@@ -30,7 +30,7 @@ Também inclui um plano para desacoplar a forma de saída da migração. Hoje o 
 | 10 | Criar interface gráfica para leigos/configuração assistida de migrações | Alto | Alto |
 | 11 | Criar camada de execução performática para migrações pesadas, com opção de executor Go | Alto | Muito alto |
 | 12 | Adicionar paralelismo e streaming controlados (primeira parte feita) | Alto | Muito alto |
-| 13 | Registrar checkpoints do estado atual da migração (primeira parte feita) | Médio | Alto |
+| 13 | Registrar checkpoints do estado atual da migração (geração e aplicação feitas) | Médio | Alto |
 | 14 | Evoluir logs, métricas e relatórios de execução (primeira parte feita) | Médio | Alto |
 | 15 | Avaliar migração em tempo real com Debezium | Alto | Alto |
 
@@ -230,7 +230,7 @@ A combinação `MirrorOutput(SqlFileOutput, DirectDatabaseOutput(mode='rollback'
 - medir a política `continue` numa carga real antes de usá-la num banco com réplica
 - medir se o túnel SSH até o destino derruba a conexão ociosa numa geração longa com `--output direct`
 - medir o output direto numa carga real e decidir se vale agrupar operações para reduzir o custo por comando
-- aplicar em paralelo, por várias conexões, depois que a aplicação tiver checkpoint por etapa (ver itens 12 e 13): sem isso, uma falha deixaria parte da carga confirmada sem saber qual
+- aplicar em paralelo, por várias conexões; o checkpoint na aplicação, pré-requisito disso, já existe (ver itens 12 e 13)
 
 ### Escolha do output
 
@@ -562,7 +562,7 @@ O Go não deve virar a camada de regra da migração. Ele deve executar trabalho
 
 A change `paralelizar-geracao-de-tarefas-independentes` implementou o paralelismo entre tarefas. O script do cliente declara tarefas com `@task(nome, sequence=1)`. As da mesma sequência rodam juntas com `--workers N`, em threads ou em processos (`--worker-mode`). O processo principal junta o resultado delas ao arquivo da fase na ordem declarada, sem mudar os artefatos. Na AcmeEdu, os artefatos saíram iguais com 1, 2 e 4 workers nos dois modos. O tempo não caiu de forma clara, porque a geração dela leva cerca de 1 s contra um banco local.
 
-Ficam para depois: medir numa carga real com a origem remota, a leitura em streaming, o paralelismo dentro de uma tarefa (por faixa de chave ou partição), dependências por `after=` além da sequência e a aplicação paralela, que depende de checkpoint na aplicação.
+Ficam para depois: medir numa carga real com a origem remota, a leitura em streaming, o paralelismo dentro de uma tarefa (por faixa de chave ou partição), dependências por `after=` além da sequência e a aplicação paralela. O pré-requisito dela, o checkpoint na aplicação, foi entregue pela `registrar-checkpoints-da-aplicacao` (item 13); falta uma numeração de comandos que não dependa da leitura em ordem.
 
 Hoje a migração é pensada como uma sequência previsível de etapas. Isso favorece rastreabilidade, mas limita desempenho em bases grandes. Futuramente, o motor pode executar partes independentes em paralelo e processar dados em streaming, sem carregar tudo em memória.
 
@@ -614,7 +614,9 @@ O streaming deve ser tratado como contrato do `SourceAdapter` e do `ExecutionAda
 
 A change `registrar-checkpoints-da-geracao` implementou o checkpoint da geração. O nome de cada tarefa é a identidade dela no `checkpoint.json`, que guarda a posição da tarefa no arquivo da fase e o sha256 do arquivo até ali. Com `--resume`, uma geração que falhou continua na mesma pasta, pulando as tarefas concluídas, desde que a impressão digital da execução e a contagem da origem não tenham mudado. Na AcmeEdu, uma geração derrubada parando a V1 no meio da carga retomou sem gerar de novo as tarefas concluídas. Os arquivos saíram iguais aos de uma geração limpa.
 
-Ficam para depois: checkpoint na aplicação, que é o pré-requisito da aplicação paralela; checkpoint por lote dentro de uma tarefa; e a retomada com o output direto ou híbrido.
+A change `registrar-checkpoints-da-aplicacao` implementou o checkpoint da aplicação. Com `--commit task`, cada tarefa do `checkpoint.json` da geração e cada intervalo entre tarefas vira um trecho confirmado com o seu progresso, gravado no destino (`hermes.aplicacao_trechos`) na mesma transação dos comandos. `Aplicar.py --resume` continua do primeiro trecho não confirmado, com o estado da sessão, os contadores e o `erros.txt` do último trecho confirmado. Uma aplicação nova recusa um destino com aplicação incompleta, salvo com `--discard-incomplete`. Os testes interrompem a aplicação em cada comando, antes de cada `COMMIT` e entre o `COMMIT` e o espelho local, e a retomada deixa o destino e o relatório iguais aos de uma aplicação limpa.
+
+Ficam para depois: checkpoint por lote dentro de uma tarefa, a retomada com o output direto ou híbrido e a aplicação paralela.
 
 Uma migração longa não deve precisar começar do zero depois de uma falha operacional. O projeto pode evoluir para registrar checkpoints confiáveis por fase, tabela e batch.
 
@@ -747,7 +749,7 @@ Para evoluir com segurança, a ordem sugerida é:
 7. Definir um formato declarativo para planos de migração
 8. Criar `ExecutionAdapter` para separar orquestração de execução pesada
 9. Adicionar logs estruturados, métricas e relatórios (primeira parte feita)
-10. Adicionar checkpoints por fase/tabela/batch (feito na geração; falta a aplicação)
+10. Adicionar checkpoints por fase/tabela/batch (feito na geração e na aplicação, por tarefa)
 11. Implementar um executor `bulk-copy` antes de considerar outra linguagem
 12. Introduzir paralelismo e streaming apenas depois de checkpoints e métricas (paralelismo entre tarefas da geração feito)
 13. Só depois considerar novos adapters concretos de origem/destino

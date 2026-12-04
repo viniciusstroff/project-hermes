@@ -123,4 +123,4 @@ Objetivo:
 - não executa os `.sql` gerados, a não ser com `--apply` ou `--dry-run`;
 - não valida o resultado funcional da aplicação.
 
-A aplicação dos SQLs é um passo separado, pelo `Aplicar.py` ou pelas opções `--apply` e `--dry-run`. Ela roda numa única transação: se um comando falha, o `ROLLBACK` desfaz a carga inteira. Os detalhes estão em [execucao.md](execucao.md#aplicando-os-sqls-no-destino).
+A aplicação dos SQLs é um passo separado, pelo `Aplicar.py` ou pelas opções `--apply` e `--dry-run`. Por padrão ela roda numa única transação: se um comando falha, o `ROLLBACK` desfaz a carga inteira. Com `--commit task`, ela confirma por tarefa e pode ser retomada depois de uma falha. Os detalhes estão em [execucao.md](execucao.md#aplicando-os-sqls-no-destino) e em [Aplicando por trechos](execucao.md#aplicando-por-trechos).
