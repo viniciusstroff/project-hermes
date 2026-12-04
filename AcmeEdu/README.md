@@ -194,3 +194,27 @@ docker exec project-hermes python3 AcmeEdu/medir_carga.py --rodadas 6 --minimos 
 O `TARGET_LOAD` só é lido do `.env`, então o script acrescenta a chave ao `AcmeEdu/.env` durante cada geração e devolve o arquivo original no fim, mesmo numa falha. Depois de cada aplicação, ele compara a foto da V2 do `provar_aplicacao.py` com a da primeira aplicação com `insert`, lê no `relatorio.json` a duração da fase `03` e os comandos executados, e roda o `conferir.py` no fim.
 
 Na última rodada, com a máquina carregada (load average entre 15 e 19), a fase `03` levou 5,9 s de mediana com `insert` (de 5,3 s a 6,5 s) e 3,1 s com `copy` (de 2,8 s a 3,6 s). O `03` caiu de 10.831 `INSERT` e 1,56 MB para 4.657 `INSERT` e 9 blocos `COPY`, com 0,84 MB. Destino, contadores e `conferir.py` saíram iguais nos dois modos. Quase todo o ganho vem de `enrollments`, que tem 6.000 linhas seguidas: o `MultiTargetMigration` de alunos e professores intercala tabelas linha a linha e deixa 4.645 inserts de uma linha só. Com mínimo de 3 ou de 5 linhas por bloco o arquivo sai igual.
+
+## Medição em escala
+
+O `escalar.py` cria uma AcmeEdu maior em bancos separados (`acmeedu_v1_grande` e `acmeedu_v2_grande`), multiplicando alunos e matrículas e mantendo o resto. O `medir_escala.py` gera com `insert` e com `copy` e aplica cada geração numa transação só, por trecho com 1 worker e por trecho com 4 workers, com as configurações intercaladas em várias rodadas. Ele compara a foto da V2 entre todas as aplicações, roda o `conferir.py` no fim e devolve o `.env` original.
+
+```bash
+docker exec project-hermes python3 AcmeEdu/escalar.py --fator 20
+docker exec project-hermes python3 AcmeEdu/medir_escala.py --rodadas 3
+```
+
+Com fator 20 (30.000 alunos, 120.000 matrículas e 211.842 linhas na fase `03`), as 18 aplicações deixaram o mesmo destino, e o `conferir.py` passou com 59 de 59. A máquina dividia os 8 núcleos com outros trabalhos, e o mesmo modo variou até duas vezes entre rodadas, então a tabela traz mediana, mínimo e máximo da fase `03`:
+
+| Fase 03 | transação única | por trecho, 1 worker | por trecho, 4 workers |
+|---|---|---|---|
+| `insert` | 171 s (96 a 200) | 134 s (46 a 138) | 63 s (44 a 88) |
+| `copy` | 37 s (22 a 67) | 28 s (23 a 74) | 30 s (29 a 77) |
+
+O que a medição mostra:
+
+- O `copy` foi de 3 a 5 vezes mais rápido que o `insert` em todas as rodadas e em todos os modos.
+- O commit por trecho não teve custo mensurável. Numa rodada à parte, na ordem inversa, a transação única e o modo por trecho deram 54 s e 62 s contra 57 s e 72 s.
+- Com `insert`, 4 workers dividiram o tempo por 2. Com `copy`, não ajudaram: quase todos os 91.668 INSERT que sobram são da tarefa `students`, cujo `MultiTargetMigration` intercala tabelas linha a linha, e essa tarefa vira o caminho crítico.
+- Com 4 workers em threads, o processo de aplicação usou perto de três quartos de um núcleo (47,8 s de CPU em 63 s de mediana com `insert`): o GIL é o próximo limite.
+- Na geração, 4 workers em threads não ganharam nada (42,3 s contra 41,5 s em sequência, e 65,4 s numa rodada mais carregada). Em processos, a geração levou 21,9 s.
