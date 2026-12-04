@@ -132,10 +132,10 @@ class ApplicationReport:
 
         return self._files[name].as_dict(time.perf_counter())
 
-    def restore_errors(self, offset: int = None):
-        """Count the errors of the restored files and cut ``erros.txt`` where the last confirmed piece left it."""
+    def restore_errors(self, count: int, offset: int = None):
+        """Errors of the confirmed pieces of a resume, and ``erros.txt`` cut where the last of them left it."""
 
-        self.error_count = sum(counters.errors for counters in self._files.values())
+        self.error_count = count
         if offset is not None:
             self._errors_file.flush()
             self._errors_file.truncate(offset)

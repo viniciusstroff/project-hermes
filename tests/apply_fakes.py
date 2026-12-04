@@ -134,8 +134,8 @@ class FakeConnection:
     ``failures`` maps a fragment of SQL to ``(message, pgcode)``. A failing
     statement leaves the transaction aborted, as in PostgreSQL: anything but
     ``ROLLBACK TO SAVEPOINT`` fails until the transaction ends.
-    ``interrupt_on`` raises ``KeyboardInterrupt`` on the first statement
-    holding that fragment. ``pending`` holds what the open transaction
+    ``interrupt_on`` raises ``KeyboardInterrupt`` on the statement number
+    ``interrupt_at`` (the first by default) holding that fragment. ``pending`` holds what the open transaction
     applied and ``committed`` what COMMIT kept on the ``server``, which
     connections may share. ``commit()`` and ``rollback()`` appear in ``log``
     as ``<commit>`` and ``<rollback>``.
@@ -153,9 +153,12 @@ class FakeConnection:
         standard_conforming_strings='on',
         parameters=None,
         server=None,
+        interrupt_at=1,
     ):
         self.failures = failures or {}
         self.interrupt_on = interrupt_on
+        self.interrupt_at = interrupt_at
+        self._interrupt_seen = 0
         self.commit_error = commit_error
         self.standard_conforming_strings = standard_conforming_strings
         # What SHOW ALL lists: the parameters of this server.
@@ -253,7 +256,9 @@ class FakeConnection:
 
     def _check(self, sql):
         if self.interrupt_on and self.interrupt_on in sql:
-            raise KeyboardInterrupt
+            self._interrupt_seen += 1
+            if self._interrupt_seen == self.interrupt_at:
+                raise KeyboardInterrupt
         for fragment, (message, pgcode) in self.failures.items():
             if fragment in sql:
                 self.aborted = True

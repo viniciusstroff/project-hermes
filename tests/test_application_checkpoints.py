@@ -2,14 +2,15 @@
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from core.application import CapabilityError
 from core.apply import APPLY, COMMITTED, CONTINUE, DRY_RUN, FAILED, ROLLED_BACK, ArtifactApplier
 from core.apply.execution import PARTIAL, PHASE, TASK
-from core.apply.progress import PROGRESS_FILE
+from core.apply.progress import PROGRESS_FILE, ApplicationProgress, ApplicationResumeError, lock_directory, unlock
 from tests.apply_fakes import (
     COPY,
     FINALIZE,
@@ -291,6 +292,282 @@ class IncompleteApplicationTest(PieceTestCase):
         self.assertEqual(report.result, COMMITTED)
         self.assertFalse(self.server.schema)
         self.assertFalse(any(sql.startswith('CREATE') for sql in connection.log))
+
+
+
+class ResumeTest(PieceTestCase):
+    """A resumed application ends with the target and the report of a clean application."""
+
+    def clean(self):
+        """Target, counters and errors of a clean application on another server."""
+
+        server = FakeServer()
+        report = ArtifactApplier(self.run_dir(), session_of(FakeConnection(server=server)), commit=TASK).apply()
+        return server, report
+
+    def files(self, report):
+        return [{key: value for key, value in entry.items() if key != 'duration_seconds'}
+                for entry in report.as_dict()['files']]
+
+    def errors_text(self, report):
+        with open(report.errors_path, encoding='utf-8') as errors:
+            return errors.read()
+
+    def resume(self, report, connection=None, **options):
+        connection = connection or self.connection()
+        applier = ArtifactApplier(
+            self.run_dir(), session_of(connection), resume=os.path.basename(report.directory), **options,
+        )
+        return applier.apply(), connection
+
+    def assert_like_clean(self, resumed, clean_server, clean_report):
+        self.assertEqual(resumed.result, COMMITTED)
+        self.assertEqual(self.server.committed, clean_server.committed)
+        self.assertEqual(len(self.server.pieces), len(clean_server.pieces))
+        self.assertEqual(self.files(resumed), self.files(clean_report))
+        self.assertEqual(resumed.error_count, clean_report.error_count)
+        self.assertEqual(self.errors_text(resumed), self.errors_text(clean_report))
+
+    def test_interrupted_at_each_command(self):
+        clean_server, clean_report = self.clean()
+
+        for fragment in DATA:
+            with self.subTest(fragment=fragment):
+                self.server = FakeServer()
+                applier = ArtifactApplier(
+                    self.run_dir(), session_of(self.connection(interrupt_on=fragment)), commit=TASK,
+                )
+                with self.assertRaises(KeyboardInterrupt):
+                    applier.apply()
+                self.assertEqual(applier.report.result, PARTIAL)
+
+                resumed, _ = self.resume(applier.report)
+
+                self.assert_like_clean(resumed, clean_server, clean_report)
+                self.assertEqual([attempt['result'] for attempt in resumed.attempts], [PARTIAL, COMMITTED])
+                self.assertEqual(resumed.pieces['committed'], 10)
+
+    def test_interrupted_before_each_commit(self):
+        clean_server, clean_report = self.clean()
+
+        # The setup piece is the first record: without it nothing is on the target.
+        for record in range(2, 11):
+            with self.subTest(record=record):
+                self.server = FakeServer()
+                connection = self.connection(interrupt_on='INSERT INTO hermes.aplicacao_trechos', interrupt_at=record)
+                applier = ArtifactApplier(self.run_dir(), session_of(connection), commit=TASK)
+                with self.assertRaises(KeyboardInterrupt):
+                    applier.apply()
+                self.assertEqual(len(self.server.pieces), record - 1)
+
+                resumed, _ = self.resume(applier.report)
+
+                self.assert_like_clean(resumed, clean_server, clean_report)
+
+    def test_interrupted_between_commit_and_mirror(self):
+        clean_server, clean_report = self.clean()
+        confirm = ApplicationProgress.confirm
+        calls = []
+
+        def crash_on_fourth(progress, record):
+            calls.append(record)
+            if len(calls) == 4:
+                raise KeyboardInterrupt
+            confirm(progress, record)
+
+        applier = ArtifactApplier(self.run_dir(), session_of(self.connection()), commit=TASK)
+        with patch.object(ApplicationProgress, 'confirm', crash_on_fourth), self.assertRaises(KeyboardInterrupt):
+            applier.apply()
+        self.assertEqual(len(self.server.pieces), 4)
+        mirror = json.loads(open(os.path.join(applier.report.directory, PROGRESS_FILE), encoding='utf-8').read())
+        self.assertEqual(len(mirror['pieces']), 3)
+
+        messages = []
+        resumed = ArtifactApplier(
+            self.run_dir(), session_of(self.connection()), resume=os.path.basename(applier.report.directory),
+            log=messages.append,
+        ).apply()
+
+        self.assert_like_clean(resumed, clean_server, clean_report)
+        self.assertTrue(any('progresso.json não registrou' in message for message in messages))
+
+    def test_target_finished_and_mirror_behind(self):
+        confirm = ApplicationProgress.confirm
+
+        def crash_on_last(progress, record):
+            if record.last:
+                raise KeyboardInterrupt
+            confirm(progress, record)
+
+        applier = ArtifactApplier(self.run_dir(), session_of(self.connection()), commit=TASK)
+        with patch.object(ApplicationProgress, 'confirm', crash_on_last), self.assertRaises(KeyboardInterrupt):
+            applier.apply()
+        committed = list(self.server.committed)
+
+        resumed, connection = self.resume(applier.report)
+
+        self.assertEqual(resumed.result, COMMITTED)
+        self.assertEqual(self.server.committed, committed)
+        self.assertEqual(connection.statements(), ['<rollback>'])
+        mirror = json.loads(open(os.path.join(resumed.directory, PROGRESS_FILE), encoding='utf-8').read())
+        self.assertEqual(mirror['status'], COMMITTED)
+        self.assertEqual(len(mirror['pieces']), 10)
+
+    def test_failure_fixed_then_resumed(self):
+        clean_server, clean_report = self.clean()
+        failing = self.connection(failures={'students VALUES (2)': ('falhou', '23505')})
+        report, _ = self.apply(failing)
+        self.assertEqual(report.result, PARTIAL)
+        self.assertIn('falhou', self.errors_text(report))
+
+        resumed, _ = self.resume(report)
+
+        # The error of the rolled back piece left erros.txt.
+        self.assert_like_clean(resumed, clean_server, clean_report)
+        saved = json.loads(open(resumed.report_path, encoding='utf-8').read())
+        self.assertEqual(len(saved['attempts']), 2)
+        self.assertEqual(saved['pieces']['committed'], 10)
+
+    def test_continue_policy_keeps_the_errors_of_confirmed_pieces(self):
+        failures = {'courses VALUES (2)': ('falhou', '23505')}
+        clean_server = FakeServer()
+        clean_report = ArtifactApplier(
+            self.run_dir(), session_of(FakeConnection(server=clean_server, failures=failures)), commit=TASK,
+            on_error=CONTINUE,
+        ).apply()
+        self.assertEqual(clean_report.error_count, 1)
+
+        applier = ArtifactApplier(
+            self.run_dir(), session_of(self.connection(failures=failures, interrupt_on='teachers')), commit=TASK,
+            on_error=CONTINUE,
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            applier.apply()
+
+        resumed, _ = self.resume(applier.report, self.connection(failures=failures))
+
+        self.assert_like_clean(resumed, clean_server, clean_report)
+
+    def test_session_state_is_restored_before_the_first_command(self):
+        applier = ArtifactApplier(
+            self.run_dir(), session_of(self.connection(interrupt_on='public.holidays')), commit=TASK,
+        )
+        with self.assertRaises(KeyboardInterrupt):
+            applier.apply()
+
+        resumed, connection = self.resume(applier.report)
+
+        self.assertEqual(resumed.result, COMMITTED)
+        restore = connection.log.index('SELECT pg_catalog.set_config(%s, %s, false)')
+        first_command = connection.log.index('INSERT INTO public.holidays VALUES (1)')
+        self.assertLess(restore, first_command)
+        self.assertEqual(connection.params[restore], ('search_path', ''))
+
+    def test_missing_folder_is_rebuilt_from_the_target(self):
+        clean_server, clean_report = self.clean()
+        failing = self.connection(failures={'students VALUES (2)': ('falhou', '23505')})
+        report, _ = self.apply(failing)
+        shutil.rmtree(report.directory)
+
+        resumed, _ = self.resume(report)
+
+        self.assertEqual(resumed.result, COMMITTED)
+        self.assertEqual(self.server.committed, clean_server.committed)
+        self.assertEqual(resumed.commit, TASK)
+        self.assertTrue(any('não existia' in note for note in resumed.notes))
+        self.assertEqual(self.files(resumed), self.files(clean_report))
+
+
+class ResumeRefusalTest(PieceTestCase):
+    def partial(self):
+        report, _ = self.apply(self.connection(failures={'students VALUES (2)': ('falhou', '23505')}))
+        self.assertEqual(report.result, PARTIAL)
+        return os.path.basename(report.directory)
+
+    def test_finished_application(self):
+        report, _ = self.apply()
+
+        with self.assertRaises(ApplicationResumeError) as raised:
+            ArtifactApplier(self.run_dir(), Mock(), resume=os.path.basename(report.directory))
+        self.assertIn('já terminou', str(raised.exception))
+
+    def test_changed_artifact(self):
+        folder = self.partial()
+        with open(os.path.join(self.run_dir(), 'comandos', FINALIZE), 'a', encoding='utf-8') as artifact:
+            artifact.write('-- editado\n')
+        connect = Mock()
+
+        with self.assertRaises(ApplicationResumeError) as raised:
+            ArtifactApplier(self.run_dir(), connect, resume=folder)
+
+        self.assertIn(FINALIZE, str(raised.exception))
+        connect.assert_not_called()
+
+    def test_different_commit_unit_or_policy(self):
+        folder = self.partial()
+
+        for options, expected in (({'commit': PHASE}, 'unidade de commit task'), ({'on_error': CONTINUE}, 'stop')):
+            with self.subTest(**options), self.assertRaises(ApplicationResumeError) as raised:
+                ArtifactApplier(self.run_dir(), Mock(), resume=folder, **options)
+            self.assertIn(expected, str(raised.exception))
+
+    def test_same_settings_given_again(self):
+        folder = self.partial()
+
+        report = ArtifactApplier(
+            self.run_dir(), session_of(self.connection()), resume=folder, commit=TASK, on_error='stop',
+        ).apply()
+
+        self.assertEqual(report.result, COMMITTED)
+
+    def test_target_without_the_pieces(self):
+        folder = self.partial()
+        self.server = FakeServer(control=True)
+
+        report = ArtifactApplier(self.run_dir(), session_of(self.connection()), resume=folder).apply()
+
+        self.assertEqual(report.result, FAILED)
+        self.assertIn('não tem trecho confirmado', report.failure)
+        self.assertEqual(self.server.committed, [])
+
+    def test_mirror_ahead_of_the_target(self):
+        folder = self.partial()
+        self.server.pieces.pop()
+
+        report = ArtifactApplier(self.run_dir(), session_of(self.connection()), resume=folder).apply()
+
+        self.assertEqual(report.result, PARTIAL)
+        self.assertIn('que o destino não tem', report.failure)
+
+    def test_discarded_application(self):
+        folder = self.partial()
+        self.apply(discard_incomplete=True)
+
+        report = ArtifactApplier(self.run_dir(), session_of(self.connection()), resume=folder).apply()
+
+        self.assertEqual(report.result, PARTIAL)
+        self.assertIn('foi descartada', report.failure)
+
+    def test_folder_in_use(self):
+        folder = self.partial()
+        handle = lock_directory(os.path.join(self.run_dir(), 'aplicacoes', folder))
+        self.addCleanup(unlock, handle)
+        connect = Mock()
+
+        with self.assertRaises(ApplicationResumeError) as raised:
+            ArtifactApplier(self.run_dir(), connect, resume=folder).apply()
+
+        self.assertIn('em uso', str(raised.exception))
+        connect.assert_not_called()
+
+    def test_invalid_combinations(self):
+        folder = self.partial()
+
+        for options in ({'mode': DRY_RUN}, {'discard_incomplete': True}, {'commit': 'single'}):
+            with self.subTest(**options), self.assertRaises(ValueError):
+                ArtifactApplier(self.run_dir(), Mock(), resume=folder, **options)
+        with self.assertRaises(ApplicationResumeError):
+            ArtifactApplier(self.run_dir(), Mock(), resume='../fora')
 
 
 if __name__ == '__main__':

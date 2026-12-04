@@ -175,12 +175,15 @@ class ApplicationProgress:
             'failure': None, 'attempts': [], 'pieces': [],
         }
         progress = cls(directory, data, lock)
-        progress._begin_attempt()
+        progress.begin_attempt()
         return progress
 
     @classmethod
     def reopen(cls, directory: str, application: str, fingerprint: dict) -> 'ApplicationProgress':
-        """Reopen the mirror of a resumed application, or start one when the folder lost it."""
+        """Lock the folder of a resumed application and load its mirror, or a new one when the folder lost it.
+
+        The attempt starts with ``begin_attempt()``, once the resume goes on.
+        """
 
         lock = lock_directory(directory)
         try:
@@ -193,9 +196,7 @@ class ApplicationProgress:
                 'version': 1, 'application': application, 'fingerprint': fingerprint, 'status': 'running',
                 'failure': None, 'attempts': [], 'pieces': [],
             }
-        progress = cls(directory, data, lock)
-        progress._begin_attempt()
-        return progress
+        return cls(directory, data, lock)
 
     def replace_pieces(self, records: list):
         """Take the pieces the target holds, which may be one ahead of the mirror."""
@@ -232,7 +233,7 @@ class ApplicationProgress:
         unlock(self._lock)
         self._lock = None
 
-    def _begin_attempt(self):
+    def begin_attempt(self):
         self.data['status'] = 'running'
         self.data['failure'] = None
         self.data['attempts'].append({'started_at': _now(), 'finished_at': None, 'result': None})
