@@ -20,17 +20,17 @@ Também inclui um plano para desacoplar a forma de saída da migração. Hoje o 
 |---|---|---|---|
 | 1 | Tornar a migração agnóstica de adapter de origem/destino (feito) | Alto | Muito alto |
 | 2 | Tornar a saída configurável: migração direta vs gerar arquivos (feito) | Alto | Muito alto |
-| 3 | Migrar outros Acmes para a nova arquitetura | Alto | Muito alto |
+| 3 | Converter os clientes privados para o core desacoplado | Alto | Muito alto |
 | 4 | Testes unitários e de contrato do core | Médio | Alto |
-| 5 | Eliminar SQL manual residual dos Acmes | Médio | Alto |
+| 5 | Eliminar SQL manual residual dos clientes | Médio | Alto |
 | 6 | Expandir o uso de `MultiTargetMigration` | Médio | Médio |
 | 7 | Padronizar lookups de referência (feito) | Médio | Médio |
 | 8 | Revisar estratégias e expressões dependentes de dialeto (feito) | Médio | Médio |
 | 9 | Limpar código legado e utilitários obsoletos (feito) | Baixo | Baixo |
 | 10 | Criar interface gráfica para leigos/configuração assistida de migrações | Alto | Alto |
 | 11 | Criar camada de execução performática para migrações pesadas, com opção de executor Go | Alto | Muito alto |
-| 12 | Adicionar paralelismo e streaming controlados | Alto | Muito alto |
-| 13 | Registrar checkpoints do estado atual da migração | Médio | Alto |
+| 12 | Adicionar paralelismo e streaming controlados (primeira parte feita) | Alto | Muito alto |
+| 13 | Registrar checkpoints do estado atual da migração (primeira parte feita) | Médio | Alto |
 | 14 | Evoluir logs, métricas e relatórios de execução (primeira parte feita) | Médio | Alto |
 | 15 | Avaliar migração em tempo real com Debezium | Alto | Alto |
 
@@ -93,7 +93,7 @@ A change `introduzir-mirror-output` fez a Fase 2. O contrato ganhou `finish(succ
 
 A change `aplicar-artefatos-sql-no-destino` entregou a transação única e o dry run sem criar um output novo. O `SqlArtifactApplier`, em `core/apply/`, aplica os arquivos de uma execução depois da geração, com os modos `apply` e `dry-run` e as políticas de erro `stop` e `continue`. Ele roda pelo `Aplicar.py` ou pelo `Migracao.py` com `--apply` ou `--dry-run`. O uso está em [execucao.md](execucao.md#aplicando-os-sqls-no-destino) e o desenho em [arquitetura.md](arquitetura.md#aplicação-no-destino).
 
-O `DirectDatabaseOutput` ficou adiado, pelo motivo explicado mais abaixo. Ainda não existe forma de escolher o output pelo CLI ou pelo `.env`.
+A change `introduzir-direct-database-output` entregou o `DirectDatabaseOutput` e a opção `--output file|direct|hybrid` do `Migracao.py`. O output ainda não pode ser escolhido pelo `.env`.
 
 ### Objetivo
 
@@ -143,12 +143,11 @@ Comportamento atual, em `core/outputs/mirror.py`:
 
 #### `DirectDatabaseOutput` (implementado)
 
-Executaria direto no destino, durante a geração:
-- recebe SQL ou operação estruturada
-- controla transações
-- pode fazer commit por lote
-- exige estratégia de rollback e observabilidade
-- deve oferecer um modo de dry run (ver avaliação abaixo)
+Executa no destino durante a geração, em `core/outputs/direct.py`:
+- recebe operações, que o adapter de destino renderiza e a sessão dele lê em comandos
+- roda cada comando antes de o `write()` retornar, com a política de erro do aplicador
+- usa uma transação única: `finish(True)` faz commit no modo `apply` e rollback no `dry-run`
+- não faz commit por lote
 
 Ao detalhar o desenho apareceu um conflito com a geração da época. O `load_reference_map()` lia o destino enquanto os inserts eram gerados. Com os comandos executados durante a geração, essa leitura veria uma tabela já truncada, se usasse a mesma conexão do output. Numa conexão separada, ficaria esperando o lock do `TRUNCATE` da própria transação. Além disso, o `02_dump_compatible_tables.sql` não passa pelo output, porque o `pg_dump` grava o arquivo direto.
 
@@ -233,26 +232,15 @@ A combinação `MirrorOutput(SqlFileOutput, DirectDatabaseOutput(mode='rollback'
 - medir o output direto numa carga real e decidir se vale agrupar operações para reduzir o custo por comando
 - aplicar em paralelo, por várias conexões, depois que a aplicação tiver checkpoint por etapa (ver itens 12 e 13): sem isso, uma falha deixaria parte da carga confirmada sem saber qual
 
-### Possível configuração futura
-
-```python
-MigrationRunner(
-    source_main=PostgresSourceAdapter(...),
-    source_aux=FirebirdSourceAdapter(...),
-    target=PostgresTargetAdapter(...),
-    output=SqlFileOutput(...),
-).run(client_plan)
-```
-
-ou:
+### Escolha do output
 
 ```bash
-python3 Migracao.py Acme --output sql-file
-python3 Migracao.py Acme --output direct-db
-python3 Migracao.py Acme --output hybrid
+python3 Migracao.py Acme                              # file, o padrão
+python3 Migracao.py Acme --output direct --apply
+python3 Migracao.py Acme --output hybrid --dry-run
 ```
 
-As opções `--apply` e `--dry-run` já existem e aplicam a execução depois da geração. Se o `--output` vier, o dry run de um output direto precisa de outro nome para não se confundir com elas.
+Com `file`, `--apply` e `--dry-run` aplicam os arquivos depois da geração. Com `direct` ou `hybrid`, uma das duas é obrigatória e define o modo do output, e nada é aplicado depois.
 
 ### Riscos
 
@@ -280,18 +268,18 @@ Fase 4 (implementada pela change `introduzir-direct-database-output`):
 
 ---
 
-## 3 — Migrar os outros clientes fictícios para a nova arquitetura
+## 3 — Converter os clientes privados para o core desacoplado
 
-Os clientes fictícios `AcmeAlpha`, `AcmeBeta`, `AcmeGamma` e `AcmeDelta` ainda têm seus próprios `print_log`, `write_sql`, `set_trigger_commands` e buffers. Qualquer melhoria feita no `core/` não chega automaticamente neles.
+Os clientes reais ficam fora deste repositório. Eles foram escritos antes da `desacoplar-migracao-de-banco-e-versao`, que trocou a configuração e a API do core sem manter aliases, e não rodam sem ajuste. Neste repositório só há o `Acme` e a `AcmeEdu`, os dois já no formato novo.
 
-**O que fazer para cada Acme:**
-- herdar `BaseMigration`
-- remover infraestrutura duplicada
-- converter métodos `insert_*` simples para `TableMigration`, `ExpandMigration` ou `MultiTargetMigration`
-- substituir acesso direto a conexões por helpers/adapters do core
-- seguir o checklist em [novo-Acme.md](novo-Acme.md)
+O caminho de cada cliente está em [conversao-clientes.md](conversao-clientes.md): o `.env`, os hooks do script, as leituras e a aplicação. Um cliente novo segue [novo-cliente.md](novo-cliente.md).
 
-**Arquivos:** `AcmeAlpha/Migracao.py`, `AcmeBeta/Migracao.py`, `AcmeGamma/Migracao.py`, `AcmeDelta/Migracao.py`
+Converter o primeiro cliente também destrava as medições que a `AcmeEdu`, pequena demais, não responde:
+
+- a política `continue` num banco com réplica;
+- o túnel SSH com `--output direct` numa geração longa;
+- agrupar operações no output direto;
+- threads ou processos como padrão do `--worker-mode`.
 
 ---
 
@@ -320,26 +308,18 @@ Separar os testes em:
 
 ---
 
-## 5 — Eliminar SQL manual residual dos Acmes
+## 5 — Eliminar SQL manual residual dos clientes
 
-O Acme melhorou bastante, mas ainda há métodos montando SQL manualmente. Esses pontos continuam frágeis:
+O `Acme` e a `AcmeEdu` não têm SQL próprio. Os clientes privados ainda têm métodos montando SQL à mão, que na conversão viram `Native` (ver [conversao-clientes.md](conversao-clientes.md#2-os-hooks-do-script)). Esses pontos continuam frágeis:
 
 - escaping inconsistente
 - dificuldade de testar
 - acoplamento ao dialeto
 - risco de divergência em relação ao resto do core
 
-### Próximos candidatos a refatoração
-
-- `insert_groups`
-- `insert_actionobjects`
-- `insert_annotations`
-- `insert_depositvalues_types`
-- `insert_appointmenttypes`
-
 ### Objetivo
 
-Deixar o Acme o mais declarativo possível, e empurrar o comportamento genérico para:
+Deixar cada cliente o mais declarativo possível, e empurrar o comportamento genérico para:
 - strategies
 - helpers de referência
 - migrations do core
@@ -349,7 +329,7 @@ Deixar o Acme o mais declarativo possível, e empurrar o comportamento genérico
 
 ## 6 — Expandir o uso de `MultiTargetMigration`
 
-`MultiTargetMigration` já cobre o padrão “uma linha da V1 gera inserts em múltiplas tabelas da V2”. Hoje isso já beneficia exemplos fictícios como `acme_messages_demo` e `acme_payments_demo`, mas a abstração ainda pode crescer.
+`MultiTargetMigration` já cobre o padrão “uma linha da V1 gera inserts em múltiplas tabelas da V2”. Na `AcmeEdu`, cada aluno gera linhas em `people`, `students`, `phones` e `guardians`, e cada professor em `people`, `teachers` e `phones`. A abstração ainda pode crescer.
 
 ### Possíveis evoluções
 
@@ -761,15 +741,15 @@ Para evoluir com segurança, a ordem sugerida é:
 1. Introduzir contratos de `SourceAdapter`, `TargetAdapter` e `OutputAdapter` (feito)
 2. Adaptar `BaseMigration` para depender desses contratos sem mudar o comportamento externo (feito)
 3. Manter `SqlFileOutput` como padrão e extrair o buffer atual para ele (feito)
-4. Migrar Acmes restantes para o `core/`
+4. Converter os clientes privados para o `core/`
 5. Reduzir SQL manual residual
-6. Adicionar `MirrorOutput` (feito) e a aplicação dos arquivos com dry run (feito). O `DirectDatabaseOutput` espera a padronização dos lookups (melhoria 7)
+6. Adicionar `MirrorOutput`, a aplicação dos arquivos com dry run e o `DirectDatabaseOutput` (feito)
 7. Definir um formato declarativo para planos de migração
 8. Criar `ExecutionAdapter` para separar orquestração de execução pesada
-9. Adicionar logs estruturados, métricas e relatórios
-10. Adicionar checkpoints por fase/tabela/batch
+9. Adicionar logs estruturados, métricas e relatórios (primeira parte feita)
+10. Adicionar checkpoints por fase/tabela/batch (feito na geração; falta a aplicação)
 11. Implementar um executor `bulk-copy` antes de considerar outra linguagem
-12. Introduzir paralelismo e streaming apenas depois de checkpoints e métricas
+12. Introduzir paralelismo e streaming apenas depois de checkpoints e métricas (paralelismo entre tarefas da geração feito)
 13. Só depois considerar novos adapters concretos de origem/destino
 14. Implementar a interface gráfica usando o plano declarativo como contrato
 15. Avaliar um executor externo em Go ou Rust apenas se medições reais justificarem
