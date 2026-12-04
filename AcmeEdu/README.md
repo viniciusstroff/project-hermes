@@ -217,4 +217,4 @@ O que a medição mostra:
 - O commit por trecho não teve custo mensurável. Numa rodada à parte, na ordem inversa, a transação única e o modo por trecho deram 54 s e 62 s contra 57 s e 72 s.
 - Com `insert`, 4 workers dividiram o tempo por 2. Com `copy`, não ajudaram: quase todos os 91.668 INSERT que sobram são da tarefa `students`, cujo `MultiTargetMigration` intercala tabelas linha a linha, e essa tarefa vira o caminho crítico.
 - Com 4 workers em threads, o processo de aplicação usou perto de três quartos de um núcleo (47,8 s de CPU em 63 s de mediana com `insert`): o GIL é o próximo limite.
-- Na geração, 4 workers em threads não ganharam nada (42,3 s contra 41,5 s em sequência, e 65,4 s numa rodada mais carregada). Em processos, a geração levou 21,9 s.
+- Na geração, 4 workers em threads não ganharam nada (42,3 s contra 41,5 s em sequência). Numa rodada à parte, a geração com 4 workers levou 65,4 s em threads e 21,9 s em processos; nas outras rodadas, a geração em sequência levou de 27,6 s a 41,5 s.
