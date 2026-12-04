@@ -104,6 +104,25 @@ def check_resumable(run_dir: str):
             raise CheckpointError(f'A execução {run_dir} já terminou com sucesso: não há o que retomar.')
 
 
+def generation_phases(run_dir: str):
+    """Status and phases recorded by the checkpoint of a generation, or None without a readable one.
+
+    For the applier, the only reader of this format outside this module. Each
+    phase has ``marks``, the tasks in file order with ``name``, ``sequence``,
+    ``start`` and ``end`` in bytes, and ``closed``, with the ``size`` and
+    ``sha256`` of the whole artifact, once the phase closed.
+    """
+
+    try:
+        with open(os.path.join(run_dir, CHECKPOINT_FILE), encoding='utf-8') as checkpoint_file:
+            data = json.load(checkpoint_file)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {'status': data.get('status'), 'phases': data.get('phases') or {}}
+
+
 class Checkpoint:
     """The ``checkpoint.json`` of a run, held under a lock while the run goes on."""
 

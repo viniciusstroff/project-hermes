@@ -46,6 +46,44 @@ def make_run(tmpdir, files=None, status='success', debug=False, listed=None, tar
     return run_dir
 
 
+def make_task_run(tmpdir, layout, status='success', **options):
+    """Run directory whose artifacts are made of parts, with a generation checkpoint.
+
+    ``layout`` maps each artifact to its parts: ``(task, text)``, with
+    ``task`` None for text outside tasks. The checkpoint records one mark per
+    task, with positions and sha256 in bytes as the generation records them,
+    and every phase closed.
+    """
+
+    files = {name: ''.join(text for _, text in parts) for name, parts in layout.items()}
+    run_dir = make_run(tmpdir, files=files, **options)
+    write_generation_checkpoint(run_dir, layout, status)
+    return run_dir
+
+
+def write_generation_checkpoint(run_dir, layout, status='success'):
+    import hashlib
+
+    phases = {}
+    for name, parts in layout.items():
+        digest = hashlib.sha256()
+        position = 0
+        marks = []
+        for task, text in parts:
+            data = text.encode('utf-8')
+            start, start_sha256 = position, digest.hexdigest()
+            digest.update(data)
+            position += len(data)
+            if task is not None:
+                marks.append({
+                    'name': task, 'sequence': 1, 'start': start, 'start_sha256': start_sha256,
+                    'end': position, 'sha256': digest.hexdigest(),
+                })
+        phases[name[3:].rsplit('.', 1)[0]] = {'marks': marks, 'closed': {'size': position, 'sha256': digest.hexdigest()}}
+    with open(os.path.join(run_dir, 'checkpoint.json'), 'w', encoding='utf-8') as checkpoint_file:
+        json.dump({'version': 1, 'status': status, 'phases': phases}, checkpoint_file)
+
+
 def session_of(connection):
     """Session opener of the PostgreSQL adapter over a fake connection."""
 

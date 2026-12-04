@@ -22,6 +22,12 @@ DRY_RUN = 'dry-run'
 STOP = 'stop'
 CONTINUE = 'continue'
 
+# Commit units: everything in one transaction, one commit per artifact, one per piece.
+SINGLE = 'single'
+PHASE = 'phase'
+TASK = 'task'
+COMMIT_UNITS = (SINGLE, PHASE, TASK)
+
 COMMITTED = 'committed'
 ROLLED_BACK = 'rolled_back'
 FAILED = 'failed'
