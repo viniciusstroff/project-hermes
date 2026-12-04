@@ -24,7 +24,10 @@ END_OF_DATA = '\\.\n'
 
 
 class CopyRenderer:
-    def __init__(self, adapter, block_rows: int = COPY_BLOCK_ROWS, min_rows: int = COPY_MIN_ROWS):
+    def __init__(self, adapter, block_rows: int = None, min_rows: int = None):
+        # Read when the renderer is created, so a measurement can change the module constants.
+        block_rows = COPY_BLOCK_ROWS if block_rows is None else block_rows
+        min_rows = COPY_MIN_ROWS if min_rows is None else min_rows
         if min_rows < 1 or block_rows < min_rows:
             raise ValueError('min_rows precisa ser 1 ou mais, e block_rows pelo menos min_rows')
         self._adapter = adapter
