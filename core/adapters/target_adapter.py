@@ -1,6 +1,41 @@
 from typing import Any, Iterator, Mapping, Protocol
 
 
+class OperationRenderer(Protocol):
+    """Renders the operations of one output, keeping state between them.
+
+    ``feed`` may hold commands back, as a COPY block does with its first
+    rows, and raises a value error for the operation that brought the value.
+    ``close`` gives what is held and ends any open block: the output calls
+    it whenever what comes next may come from somewhere else (a phase, a
+    task, an included file).
+    """
+
+    def feed(self, operation) -> list[str]: ...
+
+    def close(self) -> list[str]: ...
+
+
+class _PlainRenderer:
+    """Renderer of an adapter without one: each operation alone, nothing held."""
+
+    def __init__(self, target):
+        self._target = target
+
+    def feed(self, operation) -> list:
+        return self._target.render(operation)
+
+    def close(self) -> list:
+        return []
+
+
+def renderer_for(target) -> OperationRenderer:
+    """A new renderer for one output: the adapter's own, or one around ``render()``."""
+
+    renderer = getattr(target, 'renderer', None)
+    return renderer() if callable(renderer) else _PlainRenderer(target)
+
+
 class TargetAdapter(Protocol):
     """Contract for a migration target.
 

@@ -255,17 +255,29 @@ def _run_inline(context, task: Task):
     units_before = len(context.metrics.units)
     if output is not None:
         output.begin_task()
+    else:
+        _end_block(context)
     context._running_task = task.name
     try:
         task.run(context)
     finally:
         context._running_task = None
+    if output is None:
+        _end_block(context)
     finished = datetime.datetime.now()
     duration = time.monotonic() - clock
     if output is not None:
         units = [unit.checkpoint_dict() for unit in context.metrics.units[units_before:]]
         output.end_task(task, units, MAIN_WORKER, started, finished, duration)
     context.metrics.task_finished(task.name, task.sequence, MAIN_WORKER, started, finished, duration)
+
+
+def _end_block(context):
+    """A COPY block must not cross a task, as it cannot in the segment of a parallel run."""
+
+    end_block = getattr(getattr(context, 'output', None), 'end_block', None)
+    if end_block is not None:
+        end_block()
 
 
 def _checkpointed_output(context):
