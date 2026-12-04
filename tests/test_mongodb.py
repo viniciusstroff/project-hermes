@@ -348,6 +348,24 @@ class MongoSessionTest(unittest.TestCase):
         ])
         self.assertEqual(session.pending, 0)
 
+    def test_begin_after_commit_starts_a_transaction_in_the_same_session(self):
+        database = FakeDatabase()
+        client = FakeClient(database)
+        sessions = []
+        start_session = client.start_session
+        client.start_session = lambda: sessions.append(1) or start_session()
+        session = MongoSession(client, database)
+
+        session.begin()
+        session.commit()
+        session.begin()
+        session.commit()
+
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(database.calls, [
+            ('start_transaction',), ('commit_transaction',), ('start_transaction',), ('commit_transaction',),
+        ])
+
     def test_batch_failure_names_the_position_and_the_code(self):
         database = FakeDatabase(fail_insert=1)
         session = MongoSession(FakeClient(database), database)

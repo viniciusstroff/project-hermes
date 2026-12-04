@@ -58,11 +58,25 @@ class PostgresSession:
         }
 
     def begin(self):
+        """Start a transaction. An application by pieces calls it again after each commit."""
+
+        # psycopg2 opens the transaction on the first statement.
+        self._open()
+
+    def _open(self):
+        """Prepare the connection once: encoding, transaction mode and the settings of the server.
+
+        Read again after a commit, in the middle of an artifact, the setting
+        would be the one a SET of the artifact left, and end_artifact() would
+        go back to the wrong value.
+        """
+
+        if self._cursor is not None:
+            return
         # The generated files and pg_dump -E utf-8 are UTF-8.
         set_encoding = getattr(self.connection, 'set_client_encoding', None)
         if set_encoding is not None:
             set_encoding('UTF8')
-        # psycopg2 opens the transaction on the first statement.
         self.connection.autocommit = False
         self._cursor = self.connection.cursor()
         self._cursor.execute('SHOW standard_conforming_strings')

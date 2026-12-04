@@ -494,6 +494,23 @@ class SessionLinesTest(unittest.TestCase):
 
         self.assertEqual(commands[-1].text, "INSERT INTO notes VALUES ('c\\')")
 
+    def test_begin_after_commit_keeps_the_settings_of_the_artifact(self):
+        connection = FakeConnection()
+        session = self.begun(connection)
+        text = ["INSERT INTO notes VALUES ('it\\'s');\n"]
+
+        list(session.commands(['SET standard_conforming_strings = off;\n'], dry_run=False))
+        session.commit()
+        session.begin()
+
+        self.assertEqual(connection.log.count('SHOW standard_conforming_strings'), 1)
+        self.assertEqual(connection.log.count('SHOW ALL'), 1)
+        commands = list(session.commands(text, dry_run=False))
+        self.assertEqual([command.text for command in commands], ["INSERT INTO notes VALUES ('it\\'s')"])
+        session.end_artifact()
+        with self.assertRaises(ArtifactReadError):
+            list(session.commands(text, dry_run=False, source=LOAD))
+
     def test_waits_between_commands_turns_off_the_idle_limit(self):
         waiting = FakeConnection()
         session = self.begun(waiting, waits=True)

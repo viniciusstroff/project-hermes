@@ -368,7 +368,7 @@ def _convert(value):
 
 
 class MongoSession:
-    """One client session and one transaction for an application."""
+    """One client session for an application, with one transaction or one per piece."""
 
     def __init__(self, client, database):
         self.client = client
@@ -393,7 +393,10 @@ class MongoSession:
         return description
 
     def begin(self):
-        self._session = self.client.start_session()
+        """Start a transaction in the client session, opened once. Called again after each commit."""
+
+        if self._session is None:
+            self._session = self.client.start_session()
         self._session.start_transaction()
 
     def commands(self, lines, dry_run: bool, first_line: int = 1, source: str = None):
