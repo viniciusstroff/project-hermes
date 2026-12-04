@@ -443,6 +443,10 @@ class MongoSession:
         self.flush()
         self._run(payload)
 
+    def parts(self, command: Command) -> list:
+        # Each line of a .jsonl is one operation already.
+        return [command]
+
     def flush(self):
         if not self._batch:
             return

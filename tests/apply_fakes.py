@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import types
 
 SETUP = '00_setup.sql'
 PREPARE = '01_prepare_target.sql'
@@ -102,9 +103,11 @@ SERVER_PARAMETERS = frozenset({
 
 
 class FakeDatabaseError(Exception):
-    def __init__(self, message, pgcode=None):
+    def __init__(self, message, pgcode=None, context=None):
         super().__init__(message)
         self.pgcode = pgcode
+        # psycopg2 puts the CONTEXT of a server error in diag.context.
+        self.diag = types.SimpleNamespace(context=context)
 
 
 class FakeServer:
@@ -302,6 +305,28 @@ class FakeConnection:
         self.pending.append(sql)
         return None
 
+    def copy(self, sql, data):
+        """COPY ... FROM stdin: each data row becomes ``COPY-ROW <entity>: <row>``, as one statement would."""
+
+        self.log.append(sql)
+        self.params.append(None)
+        if self.aborted:
+            raise FakeDatabaseError('current transaction is aborted, commands ignored until end of transaction block', '25P02')
+        entity = sql.split()[1]
+        rows = []
+        for number, row in enumerate(data.splitlines(), 1):
+            text = f'COPY-ROW {entity}: {row}'
+            if self.interrupt_on and self.interrupt_on in text:
+                self._interrupt_seen += 1
+                if self._interrupt_seen == self.interrupt_at:
+                    raise KeyboardInterrupt
+            for fragment, (message, pgcode) in self.failures.items():
+                if fragment in text:
+                    self.aborted = True
+                    raise FakeDatabaseError(message, pgcode, context=f'COPY {entity}, line {number}: "{row}"')
+            rows.append(text)
+        self.pending.extend(rows)
+
     def _insert_piece(self, params):
         self._require('pieces')
         row = tuple(json.loads(value) if index in (1, 8, 9, 10) else value for index, value in enumerate(params))
@@ -383,6 +408,9 @@ class FakeCursor:
         elif sql == 'SHOW ALL':
             rows = [(name, '', '') for name in sorted(self.connection.parameters)]
         self._rows = rows or []
+
+    def copy_expert(self, sql, file):
+        self.connection.copy(sql, file.read())
 
     def fetchone(self):
         return self._rows[0] if self._rows else None

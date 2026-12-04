@@ -11,11 +11,18 @@ settings the target does not have, such as ``transaction_timeout`` (17) on a
 ``SET`` or ``set_config`` of a parameter the server does not know.
 """
 
+import io
 import json
 import re
+from dataclasses import dataclass
 
-from core.adapters.postgres_splitter import META_COMMAND, split_sql, standard_conforming_strings_after
-from core.application import Capabilities, Command, ProgressRecord, TargetProgress
+from core.adapters.postgres_splitter import (
+    COPY_FROM_STDIN,
+    META_COMMAND,
+    split_sql,
+    standard_conforming_strings_after,
+)
+from core.application import Capabilities, Command, CommandPartError, ProgressRecord, TargetProgress
 
 CAPABILITIES = Capabilities(transactions=True, savepoints=True, suspend_constraints=True, progress=True)
 
@@ -60,11 +67,22 @@ _RESTORE_SETTING = 'SELECT pg_catalog.set_config(%s, %s, false)'
 
 _TRANSACTION_CONTROL = re.compile(r'(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT)\b', re.IGNORECASE)
 _SEQUENCE_CHANGE = re.compile(r'SELECT\s+(?:pg_catalog\s*\.\s*)?setval\s*\(', re.IGNORECASE)
-_COPY_FROM_STDIN = re.compile(r'COPY\b.*\bFROM\s+STDIN\b', re.IGNORECASE | re.DOTALL)
+# Only the text format of COPY: binary and CSV data would be read with other rules.
+_COPY_OTHER_FORMAT = re.compile(r'\b(?:BINARY|CSV)\b', re.IGNORECASE)
+# Row of a failing COPY in the CONTEXT of the error, in English or Portuguese messages.
+_COPY_ERROR_ROW = re.compile(r'COPY \S+, (?:line|linha) (\d+)')
 # SET [SESSION | LOCAL] name = value / TO value. SET TIME ZONE, SET ROLE and
 # SET TRANSACTION do not match, because no "=" or TO follows the first word.
 _SET_PARAMETER = re.compile(r'SET\s+(?:SESSION\s+|LOCAL\s+)?([A-Za-z_][\w.]*)\s*(?:=|TO\b)', re.IGNORECASE)
 _SET_CONFIG = re.compile(r"SELECT\s+(?:pg_catalog\s*\.\s*)?set_config\s*\(\s*'([^']+)'", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class CopyData:
+    """Data rows of a COPY block, with their line endings, the first of them on ``first_line``."""
+
+    lines: tuple
+    first_line: int
 
 
 class PostgresSession:
@@ -142,7 +160,33 @@ class PostgresSession:
             yield _command(statement, dry_run, self._parameters)
 
     def execute(self, command: Command):
+        if isinstance(command.payload, CopyData):
+            self._copy(command)
+            return
         self._cursor.execute(command.text)
+
+    def parts(self, command: Command) -> list:
+        """A COPY block as blocks of one row, each with its line; any other command as it is."""
+
+        data = command.payload
+        if not isinstance(data, CopyData) or len(data.lines) < 2:
+            return [command]
+        return [
+            Command(command.text, data.first_line + index, payload=CopyData((line,), data.first_line + index))
+            for index, line in enumerate(data.lines)
+        ]
+
+    def _copy(self, command: Command):
+        data = command.payload
+        try:
+            self._cursor.copy_expert(command.text, io.StringIO(''.join(data.lines)))
+        except Exception as exc:
+            row = _copy_error_row(exc)
+            if row is None or not 1 <= row <= len(data.lines):
+                raise
+            line = data.lines[row - 1]
+            part = Command(line.rstrip('\r\n'), data.first_line + row - 1, payload=CopyData((line,), data.first_line + row - 1))
+            raise CommandPartError(part, exc) from exc
 
     def flush(self):
         pass
@@ -270,14 +314,22 @@ def _command(statement, dry_run: bool, parameters) -> Command:
     # setval is not undone by ROLLBACK, so a dry run must not call it.
     if dry_run and _SEQUENCE_CHANGE.match(text):
         return Command(text, statement.line, skip='sequence_change')
-    if _COPY_FROM_STDIN.match(text):
-        return Command(
-            text,
-            statement.line,
-            error='COPY ... FROM stdin não é suportado, porque os dados viriam no formato do psql. '
-                  'Gere o dump com --column-inserts.',
-        )
+    if statement.data is not None:
+        options = COPY_FROM_STDIN.sub('', text, count=1)
+        if _COPY_OTHER_FORMAT.search(options) or re.match(r'COPY\s+BINARY\b', text, re.IGNORECASE):
+            return Command(text, statement.line, error='COPY ... FROM stdin só é aceito no formato texto.')
+        data = CopyData(statement.data, statement.data_line)
+        return Command(text, statement.line, payload=data, count=len(statement.data))
     return Command(text, statement.line)
+
+
+def _copy_error_row(exc: BaseException):
+    """Row of the COPY block named in the CONTEXT of a server error, or None."""
+
+    diag = getattr(exc, 'diag', None)
+    context = getattr(diag, 'context', None) or ''
+    match = _COPY_ERROR_ROW.search(context)
+    return int(match.group(1)) if match else None
 
 
 def _set_parameter(text: str):

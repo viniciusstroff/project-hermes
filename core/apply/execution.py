@@ -14,7 +14,14 @@ direct output reads them from the operations during the generation.
 
 from dataclasses import dataclass
 
-from core.application import ArtifactReadError, CapabilityError, Command, DeferredCommandError, check_capabilities
+from core.application import (
+    ArtifactReadError,
+    CapabilityError,
+    Command,
+    CommandPartError,
+    DeferredCommandError,
+    check_capabilities,
+)
 
 APPLY = 'apply'
 DRY_RUN = 'dry-run'
@@ -172,6 +179,9 @@ class StopPolicy:
             call()
         except DeferredCommandError as exc:
             self._fail(self._pending[exc.position], exc.cause)
+        except CommandPartError as exc:
+            # The row of the block that failed, with its own line.
+            self._fail(CommandItem(current.file, current.number, exc.part), exc.cause)
         except Exception as exc:
             if current is None:
                 raise
@@ -179,7 +189,7 @@ class StopPolicy:
         # What the session no longer holds has run.
         still = len(self._pending) - getattr(self._session, 'pending', 0)
         for done in self._pending[:still]:
-            self._report.record_executed(done.file)
+            self._report.record_executed(done.file, done.command.count)
         self._pending = self._pending[still:]
 
     def _fail(self, item: CommandItem, exc: BaseException):
@@ -191,10 +201,12 @@ class StopPolicy:
 class ContinuePolicy:
     """Failing commands are rolled back and recorded, the others stay.
 
-    Commands run inside a savepoint per batch. When one fails, the batch
-    goes back to its savepoint and is replayed one command at a time, each
-    with its own savepoint. The next command opens a new batch. It needs
-    savepoints, so its sessions run each command when ``execute`` is called.
+    Commands run inside a savepoint per batch of ``batch_size`` rows. When
+    one fails, the batch goes back to its savepoint and is replayed one row
+    at a time, each with its own savepoint: a COPY block is replayed as one
+    COPY per row, through ``session.parts()``. The next command opens a new
+    batch. It needs savepoints, so its sessions run each command when
+    ``execute`` is called.
     """
 
     BATCH_SAVEPOINT = 'hermes_lote'
@@ -205,11 +217,13 @@ class ContinuePolicy:
         self._report = report
         self._batch_size = batch_size
         self._batch = []
+        self._rows = 0
 
     def execute(self, item: CommandItem):
         if not self._batch:
             self._session.savepoint(self.BATCH_SAVEPOINT)
         self._batch.append(item)
+        self._rows += item.command.count
 
         try:
             self._session.execute(item.command)
@@ -218,7 +232,7 @@ class ContinuePolicy:
             self._replay_batch()
             return
 
-        if len(self._batch) >= self._batch_size:
+        if self._rows >= self._batch_size:
             self.flush()
 
     def flush(self):
@@ -226,21 +240,26 @@ class ContinuePolicy:
             return
         self._session.release(self.BATCH_SAVEPOINT)
         for item in self._batch:
-            self._report.record_executed(item.file)
+            self._report.record_executed(item.file, item.command.count)
         self._batch = []
+        self._rows = 0
 
     def _replay_batch(self):
-        batch, self._batch = self._batch, []
+        batch, self._batch, self._rows = self._batch, [], 0
+        parts = getattr(self._session, 'parts', None)
         for item in batch:
-            self._session.savepoint(self.STATEMENT_SAVEPOINT)
-            try:
-                self._session.execute(item.command)
-            except Exception as exc:
-                self._session.rollback_to(self.STATEMENT_SAVEPOINT)
-                self._report.record_error(item.file, item.number, item.command, exc, self._session.error_code(exc))
-            else:
-                self._report.record_executed(item.file)
-            self._session.release(self.STATEMENT_SAVEPOINT)
+            for part in parts(item.command) if parts is not None else [item.command]:
+                self._session.savepoint(self.STATEMENT_SAVEPOINT)
+                try:
+                    self._session.execute(part)
+                except Exception as exc:
+                    self._session.rollback_to(self.STATEMENT_SAVEPOINT)
+                    failed = exc.part if isinstance(exc, CommandPartError) else part
+                    cause = exc.cause if isinstance(exc, CommandPartError) else exc
+                    self._report.record_error(item.file, item.number, failed, cause, self._session.error_code(cause))
+                else:
+                    self._report.record_executed(item.file, part.count)
+                self._session.release(self.STATEMENT_SAVEPOINT)
         self._session.release(self.BATCH_SAVEPOINT)
 
 

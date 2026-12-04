@@ -44,6 +44,9 @@ class Command:
     payload: Any = None
     """Parsed form of the command, when the session reads it into something other than text."""
 
+    count: int = 1
+    """Rows the command loads: 1 for a statement, the data rows for a COPY block."""
+
 
 @dataclass(frozen=True)
 class ProgressRecord:
@@ -101,6 +104,19 @@ class CapabilityError(Exception):
     """The target cannot honor the requested mode or error policy."""
 
 
+class CommandPartError(Exception):
+    """A command that loads several rows failed on one of them.
+
+    ``part`` is that row as a command of its own, with its line in the
+    artifact, so the report names the row instead of the whole block.
+    """
+
+    def __init__(self, part: Command, cause: BaseException):
+        self.part = part
+        self.cause = cause
+        super().__init__(str(cause))
+
+
 class DeferredCommandError(Exception):
     """A command the session had deferred (to run it in a batch) failed.
 
@@ -140,7 +156,15 @@ class TargetSession(Protocol):
     def begin(self) -> None: ...
 
     def execute(self, command: Command) -> None:
-        """Run a command, or defer it to a batch. A deferred failure raises ``DeferredCommandError``."""
+        """Run a command, or defer it to a batch.
+
+        A deferred failure raises ``DeferredCommandError``; a failure on one
+        row of a command that loads several raises ``CommandPartError``.
+        """
+        ...
+
+    def parts(self, command: Command) -> list:
+        """The command as commands of one row each, to replay a failed batch; ``[command]`` when it is one."""
         ...
 
     def flush(self) -> None:
