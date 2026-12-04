@@ -5,7 +5,8 @@ bases do profile matriz no ar e preenchidas pelo preparar_matriz.py:
 
     python3 AcmeEdu/matriz.py [caminho ...]
 
-Sem argumentos, roda todos. Para cada caminho o script troca o AcmeEdu/.env
+Sem argumentos, roda todos. Cada caminho com destino PostgreSQL tem uma
+variante -copy, com TARGET_LOAD=copy. Para cada caminho o script troca o AcmeEdu/.env
 pelas conexões do caminho, roda a migração com --dry-run, depois com --apply,
 e por fim o conferir.py. O .env original volta no fim, mesmo se algo falhar.
 O mesmo AcmeEdu.py roda em todos: só as conexões mudam.
@@ -45,6 +46,12 @@ SCENARIOS = {
     'fb3-pg': firebird('SOURCE_V1', 'acmeedu-fb3') + postgres('TARGET', 'acmeedu-v2', 'acmeedu_v2'),
     'fb5-pg': firebird('SOURCE_V1', 'acmeedu-fb5') + postgres('TARGET', 'acmeedu-v2', 'acmeedu_v2'),
 }
+# Each path into PostgreSQL again with the COPY load. A MongoDB target refuses it: its session already batches.
+SCENARIOS.update({
+    f'{name}-copy': [*lines, 'TARGET_LOAD=copy']
+    for name, lines in list(SCENARIOS.items())
+    if 'TARGET_ADAPTER=postgres' in lines
+})
 
 STEPS = (
     ('dry run', [sys.executable, 'Migracao.py', 'AcmeEdu', '--dry-run'], 'Resultado:'),
