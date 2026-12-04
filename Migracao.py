@@ -3,7 +3,7 @@ Ponto de entrada unificado para migrações V1→V2.
 
 Uso:
     python3 Migracao.py <cliente> [--debug [quantidade]] [--apply | --dry-run] [--on-error stop|continue]
-                        [--commit single|phase|task] [--discard-incomplete]
+                        [--commit single|phase|task] [--apply-workers N] [--discard-incomplete]
                         [--output file|direct|hybrid] [--workers N] [--worker-mode thread|process]
                         [--resume TIMESTAMP [--rerun TAREFA]]
 
@@ -104,6 +104,13 @@ def parse_args(argv=None):
              f'{TASK} confirma cada trecho; exige --apply e --output file',
     )
     parser.add_argument(
+        '--apply-workers',
+        type=int,
+        default=1,
+        metavar='N',
+        help=f'trechos de tarefa aplicados ao mesmo tempo (padrão 1); exige --apply e --commit {TASK}',
+    )
+    parser.add_argument(
         '--discard-incomplete',
         action='store_true',
         help='descarta uma aplicação por trechos que não terminou no destino, em vez de recusar; '
@@ -155,6 +162,10 @@ def parse_args(argv=None):
         parser.error('--commit exige --apply')
     if args.commit not in (None, SINGLE) and args.output != FILE_OUTPUT:
         parser.error(f'--commit {args.commit} exige --output file: o output direto aplica numa transação só')
+    if args.apply_workers < 1:
+        parser.error('--apply-workers precisa ser 1 ou mais')
+    if args.apply_workers > 1 and (args.application != APPLY or args.commit != TASK):
+        parser.error(f'--apply-workers maior que 1 exige --apply e --commit {TASK}')
     if args.discard_incomplete and not args.application:
         parser.error('--discard-incomplete exige --apply ou --dry-run')
     if args.output != FILE_OUTPUT and not args.application:
@@ -180,7 +191,7 @@ def generate(migration, debug_limit):
 
 
 def apply_generated_run(migration, mode: str, on_error: str = None, log=print, commit: str = None,
-                        discard_incomplete: bool = False) -> int:
+                        discard_incomplete: bool = False, workers: int = 1) -> int:
     # The artifacts are only complete on disk after the output is closed.
     migration.context.close()
     try:
@@ -190,7 +201,7 @@ def apply_generated_run(migration, mode: str, on_error: str = None, log=print, c
         return 1
     return run_application(
         migration.artifacts.run_dir, target, mode, on_error, log=log,
-        commit=commit, discard_incomplete=discard_incomplete,
+        commit=commit, discard_incomplete=discard_incomplete, workers=workers,
     )
 
 
@@ -238,6 +249,7 @@ def main(argv=None) -> int:
         return 0
     return apply_generated_run(
         migration, args.application, args.on_error, commit=args.commit, discard_incomplete=args.discard_incomplete,
+        workers=args.apply_workers,
     )
 
 

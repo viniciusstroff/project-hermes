@@ -3,13 +3,14 @@ Aplica no banco de destino os artefatos de uma execução gerada pelo Migracao.p
 
 Uso:
     python3 Aplicar.py <run_dir> [--dry-run] [--on-error stop|continue]
-                       [--commit single|phase|task] [--resume PASTA] [--discard-incomplete]
+                       [--commit single|phase|task] [--resume PASTA] [--discard-incomplete] [--workers N]
 
 Exemplos:
     python3 Aplicar.py runs/Acme/20261124-153000 --dry-run
     python3 Aplicar.py runs/Acme/20261124-153000
     python3 Aplicar.py runs/Acme/20261124-153000 --commit task
     python3 Aplicar.py runs/Acme/20261124-153000 --resume 20261124-160000-apply
+    python3 Aplicar.py runs/Acme/20261124-153000 --commit task --workers 4
 
 O adapter de destino vem do manifest.json da execução. A conexão vem das
 variáveis TARGET_*, com os mesmos nomes do .env do cliente: TARGET_HOST,
@@ -18,7 +19,8 @@ TARGET_PORT, TARGET_NAME, TARGET_USER e TARGET_PASS no PostgreSQL.
 Com --commit phase ou task, cada artefato ou trecho fica no destino quando
 é confirmado, com o progresso gravado no schema hermes do destino. Uma
 falha deixa a carga pela metade, e --resume continua do primeiro trecho
-que não foi confirmado.
+que não foi confirmado. Com --workers maior que 1, os trechos de tarefa que
+não gravam as mesmas tabelas rodam ao mesmo tempo, cada um na sua conexão.
 """
 
 import argparse
@@ -66,7 +68,20 @@ def parse_args(argv=None):
         action='store_true',
         help='descarta uma aplicação por trechos que não terminou no destino, em vez de recusar',
     )
+    parser.add_argument(
+        '--workers',
+        type=int,
+        default=1,
+        metavar='N',
+        help=f'trechos de tarefa aplicados ao mesmo tempo, cada um na sua conexão (padrão 1); exige --commit {TASK}',
+    )
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error('--workers precisa ser 1 ou mais')
+    if args.workers > 1 and args.dry_run:
+        parser.error('--workers maior que 1 não vale no dry run, que roda numa transação')
+    if args.workers > 1 and args.commit != TASK and not args.resume:
+        parser.error(f'--workers maior que 1 exige --commit {TASK}')
     if args.dry_run and args.commit not in (None, SINGLE):
         parser.error(f'--dry-run termina em ROLLBACK e só aceita --commit {SINGLE}')
     if args.dry_run and args.resume:
@@ -82,7 +97,7 @@ def main(argv=None, environ=None) -> int:
     config = target_connection(os.environ if environ is None else environ)
     return run_application(
         args.run_dir, config, mode, args.on_error,
-        commit=args.commit, resume=args.resume, discard_incomplete=args.discard_incomplete,
+        commit=args.commit, resume=args.resume, discard_incomplete=args.discard_incomplete, workers=args.workers,
     )
 
 

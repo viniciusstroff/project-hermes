@@ -337,7 +337,7 @@ class AplicarArgumentsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         run_dir, config, mode, on_error = run.call_args.args
         self.assertEqual((run_dir, config.get('host'), mode, on_error), ('runs/x', 'target-db', DRY_RUN, STOP))
-        self.assertEqual(run.call_args.kwargs, {'commit': None, 'resume': None, 'discard_incomplete': False})
+        self.assertEqual(run.call_args.kwargs, {'commit': None, 'resume': None, 'discard_incomplete': False, 'workers': 1})
 
     def test_commit_resume_and_discard(self):
         args = Aplicar.parse_args(['runs/x', '--commit', 'task', '--discard-incomplete'])
@@ -358,6 +358,18 @@ class AplicarArgumentsTest(unittest.TestCase):
             with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
                 Aplicar.parse_args(argv)
         self.assertEqual(Aplicar.parse_args(['runs/x', '--dry-run', '--commit', 'single']).commit, 'single')
+
+    def test_workers(self):
+        self.assertEqual(Aplicar.parse_args(['runs/x', '--commit', 'task', '--workers', '4']).workers, 4)
+        self.assertEqual(Aplicar.parse_args(['runs/x', '--resume', 'p', '--workers', '4']).workers, 4)
+        for argv in (
+            ['runs/x', '--workers', '4'],
+            ['runs/x', '--commit', 'phase', '--workers', '4'],
+            ['runs/x', '--dry-run', '--workers', '2'],
+            ['runs/x', '--commit', 'task', '--workers', '0'],
+        ):
+            with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
+                Aplicar.parse_args(argv)
 
 
 class MigracaoArgumentsTest(unittest.TestCase):
@@ -390,9 +402,12 @@ class MigracaoArgumentsTest(unittest.TestCase):
             ['Acme', '--dry-run', '--commit', 'task'],
             ['Acme', '--apply', '--output', 'direct', '--commit', 'task'],
             ['Acme', '--discard-incomplete'],
+            ['Acme', '--apply', '--apply-workers', '4'],
+            ['Acme', '--dry-run', '--apply-workers', '4'],
         ):
             with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
                 Migracao.parse_args(argv)
+        self.assertEqual(Migracao.parse_args(['Acme', '--apply', '--commit', 'task', '--apply-workers', '4']).apply_workers, 4)
 
     def test_unknown_client_exits_with_error(self):
         with patch('builtins.print') as printed:

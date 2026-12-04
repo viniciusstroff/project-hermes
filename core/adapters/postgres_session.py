@@ -233,6 +233,11 @@ class PostgresSession:
     def close(self):
         self.connection.close()
 
+    def cancel(self):
+        """Cancel the command running on this connection, from another thread."""
+
+        self.connection.cancel()
+
     # Progress -----------------------------------------------------------------
 
     def prepare_progress(self):
