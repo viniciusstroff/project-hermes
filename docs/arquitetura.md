@@ -548,9 +548,39 @@ recebe o estado do último trecho, o relatório recebe os contadores e o
 `erros.txt` volta ao tamanho registrado. Sem espelho, a unidade de commit e a
 política vêm da impressão digital gravada no destino.
 
-O que fica pronto para a aplicação paralela: trechos lidos isoladamente, chave
-por trecho com inserção concorrente segura e estado e contadores por trecho. A
-numeração de comandos ainda depende da leitura em ordem.
+Cada registro guarda os números do próprio trecho: contadores, comandos,
+linhas e, para um trecho da sessão principal, o tamanho do `erros.txt` depois
+dele. Na retomada, os contadores e a numeração de um artefato são a soma dos
+trechos confirmados. A linha em que cada trecho começa vem do plano: a leitura
+que calcula o sha256 conta as quebras de linha até cada fronteira.
+
+### Aplicação paralela
+
+Com `workers` maior que 1, `plan_steps(plan, workers)` transforma o plano em
+passos: um trecho que roda sozinho na sessão principal ou um `Group`. Um grupo
+junta trechos de tarefa seguidos, do mesmo artefato e da mesma sequência, cujo
+`writes` (registrado pela geração em cada marca do `checkpoint.json`) é
+conhecido e não tem `native`. Cada trecho do grupo espera os anteriores que
+gravam alguma das suas tabelas, e o último trecho da aplicação espera todos os
+outros, para o destino nunca ter o último antes deles.
+
+O `core/apply/parallel.py` roda os grupos num `ThreadPoolExecutor`. Cada
+worker tem a sua sessão, aberta na primeira vez que recebe um trecho. Para cada
+trecho, ele abre a transação, restaura o estado que a sessão principal tinha no
+início do grupo (os trechos de grupo só têm `Insert` e `Comment` e não mudam
+configuração), roda os comandos com a própria política de erro e um
+`PieceCollector` no lugar do relatório, grava o registro, com os erros do
+trecho, e confirma. A thread principal despacha os trechos prontos, confirma o
+espelho e junta os resultados na ordem do arquivo com `merge_piece()`:
+contadores somados, comandos renumerados e erros escritos no `erros.txt`. Uma
+falha para a distribuição, espera os trechos em andamento e sobe como
+`PieceFailed`; uma interrupção chama `cancel()` nas sessões dos workers.
+
+Na retomada, `resume_point()` aceita um prefixo do plano mais qualquer
+subconjunto do primeiro grupo incompleto. O `erros.txt` é cortado no tamanho
+registrado pelo último trecho da sessão principal, e os erros dos trechos
+paralelos do prefixo depois dele são escritos de novo a partir dos registros.
+Os trechos confirmados do grupo incompleto entram na junção sem rodar.
 
 ## Métricas da geração
 

@@ -393,7 +393,7 @@ Cada trecho grava o seu progresso no destino, na mesma transação dos comandos 
 
 No PostgreSQL, o progresso fica no schema `hermes`, criado na primeira aplicação por trechos:
 
-- `hermes.aplicacao_trechos`: uma linha por trecho confirmado, com a aplicação, a impressão digital, o artefato, o número e a faixa de bytes do trecho, a tarefa, se é o último, o estado da sessão, a posição e os contadores. As linhas ficam depois do sucesso, para auditoria;
+- `hermes.aplicacao_trechos`: uma linha por trecho confirmado, com a aplicação, a impressão digital, o artefato, o número e a faixa de bytes do trecho, a tarefa, se é o último, o estado da sessão, os comandos e as linhas do trecho, os contadores do trecho e, para um trecho aplicado em paralelo, os erros dele. As linhas ficam depois do sucesso, para auditoria;
 - `hermes.aplicacoes_descartadas`: as aplicações incompletas descartadas e quem as descartou.
 
 O usuário da carga precisa poder criar o schema. Se não puder, um DBA cria antes e dá só leitura e inserção:
@@ -404,6 +404,7 @@ CREATE TABLE hermes.aplicacao_trechos (
     aplicacao text NOT NULL, impressao jsonb NOT NULL, artefato text NOT NULL, trecho integer NOT NULL,
     tarefa text, inicio bigint NOT NULL, fim bigint NOT NULL, ultimo boolean NOT NULL,
     estado jsonb NOT NULL, posicao jsonb NOT NULL, contadores jsonb NOT NULL,
+    erros jsonb NOT NULL DEFAULT '[]'::jsonb,
     confirmado_em timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (aplicacao, artefato, trecho)
 );
@@ -457,6 +458,36 @@ Toda aplicação nova, por trechos ou não, no dry run e no output direto, lê o
 - O estado restaurado na retomada cobre as configurações de sessão. Um `Native` do cliente que use `SET ROLE`, tabela temporária ou prepared statement no meio de uma fase não é restaurado.
 - Com `--on-error continue`, o `COMMIT` de cada trecho zera as subtransações da política. O limite passa a ser a maior tarefa, não a carga inteira.
 - No MongoDB, cada trecho precisa caber no `transactionLifetimeLimitSeconds` do servidor.
+
+### Aplicando em paralelo
+
+Com `--commit task`, o `--workers N` do `Aplicar.py` (ou o `--apply-workers N` do `Migracao.py`) aplica ao mesmo tempo, em até `N` conexões, os trechos de tarefa que podem rodar juntos:
+
+```bash
+python3 Aplicar.py runs/Acme/20261124-153000 --commit task --workers 4
+python3 Migracao.py Acme --apply --commit task --apply-workers 4
+```
+
+Dois trechos rodam juntos quando são tarefas seguidas da mesma fase e da mesma sequência, nenhuma delas emitiu `Native` ou escreveu um arquivo direto (a cópia nativa) e elas gravam tabelas diferentes. Uma tarefa que grava uma tabela de outra anterior espera a anterior confirmar. Na AcmeEdu, `teachers` espera `students`, porque as duas gravam `people` e `phones`, e as outras quatro tarefas da carga rodam junto. Todo o resto (a limpeza da fase `01`, os intervalos entre tarefas, a fase `04`) roda na conexão principal, entre um grupo e outro.
+
+Com essa regra, os inserts de cada tabela chegam ao destino na ordem do arquivo, e o resultado é o mesmo da aplicação com um worker: ids seriais, ordem das linhas, linha que fica numa chave duplicada com `--on-error continue`, contadores, numeração de comandos e `erros.txt`. Os resultados dos trechos paralelos entram no relatório e no `erros.txt` na ordem do arquivo, assim que os trechos anteriores terminam.
+
+A geração registra no `checkpoint.json` o que cada tarefa grava. Os trechos de uma execução gerada antes disso rodam um de cada vez, com aviso no console e nas `notes` do relatório.
+
+Um comando que encerra um trecho paralelo aparece com a posição no trecho:
+
+```text
+Motivo: 03_load_transformed_data.sql, trecho 4 (students), comando 12 do trecho, linha 4510: ...
+```
+
+A falha de um trecho desfaz só a transação dele. A aplicação para de distribuir trechos, espera os que estão rodando confirmarem e termina como `partial`. A retomada aceita que, no grupo em que a aplicação parou, só alguns trechos estejam confirmados: ela roda os que faltam e junta os confirmados sem rodar de novo. O `--workers` pode mudar entre uma tentativa e a retomada.
+
+Cuidados:
+
+- Cada worker abre uma conexão com o destino: a carga usa até `N + 1` conexões.
+- Os workers são threads. O separador de comandos é Python e disputa o processador entre elas; o ganho vem das esperas do banco que se sobrepõem. Com `TARGET_LOAD=copy`, o separador não lê os dados dos blocos.
+- Com `--on-error continue`, os erros de um trecho paralelo ficam no registro dele em `hermes.aplicacao_trechos`, até entrarem no `erros.txt`. Uma tarefa com muitas linhas recusadas grava um registro grande.
+- Na AcmeEdu, a fase `03` com `--commit task` levou 4,8 s com um worker e 3,2 s com quatro, e 2,4 s com quatro e `TARGET_LOAD=copy`. A tarefa mais longa (`enrollments`, 6.000 linhas) e a espera de `teachers` por `students` limitam o ganho.
 
 ---
 
