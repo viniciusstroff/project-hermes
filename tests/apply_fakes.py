@@ -52,12 +52,15 @@ def make_task_run(tmpdir, layout, status='success', **options):
     """Run directory whose artifacts are made of parts, with a generation checkpoint.
 
     ``layout`` maps each artifact to its parts: ``(task, text)``, with
-    ``task`` None for text outside tasks. The checkpoint records one mark per
-    task, with positions and sha256 in bytes as the generation records them,
-    and every phase closed.
+    ``task`` None for text outside tasks, or ``(task, text, writes)``, with
+    the tables the task writes, ``'native'`` for a task with native SQL or
+    None when the generation did not record it. By default a task writes a
+    table named after it. The checkpoint records one mark per task, with
+    positions and sha256 in bytes as the generation records them, and every
+    phase closed.
     """
 
-    files = {name: ''.join(text for _, text in parts) for name, parts in layout.items()}
+    files = {name: ''.join(part[1] for part in parts) for name, parts in layout.items()}
     run_dir = make_run(tmpdir, files=files, **options)
     write_generation_checkpoint(run_dir, layout, status)
     return run_dir
@@ -71,15 +74,21 @@ def write_generation_checkpoint(run_dir, layout, status='success'):
         digest = hashlib.sha256()
         position = 0
         marks = []
-        for task, text in parts:
+        for part in parts:
+            task, text = part[0], part[1]
             data = text.encode('utf-8')
             start, start_sha256 = position, digest.hexdigest()
             digest.update(data)
             position += len(data)
             if task is not None:
+                tables = part[2] if len(part) > 2 else [task]
+                if tables == 'native':
+                    writes = {'entities': [], 'native': True}
+                else:
+                    writes = None if tables is None else {'entities': sorted(tables), 'native': False}
                 marks.append({
                     'name': task, 'sequence': 1, 'start': start, 'start_sha256': start_sha256,
-                    'end': position, 'sha256': digest.hexdigest(),
+                    'end': position, 'sha256': digest.hexdigest(), 'writes': writes,
                 })
         phases[name[3:].rsplit('.', 1)[0]] = {'marks': marks, 'closed': {'size': position, 'sha256': digest.hexdigest()}}
     with open(os.path.join(run_dir, 'checkpoint.json'), 'w', encoding='utf-8') as checkpoint_file:
