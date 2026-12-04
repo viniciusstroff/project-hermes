@@ -7,21 +7,29 @@ run the applier and turn the report into an exit code.
 """
 
 import dataclasses
+import os
 import traceback
 from typing import Callable
 
 from core.adapters.registry import AdapterResolutionError, resolve_adapter
 from core.application import CapabilityError
 from core.apply.applier import ArtifactApplier
-from core.apply.execution import FAILED, RESULT_MESSAGES
+from core.apply.execution import FAILED, PARTIAL, RESULT_MESSAGES
+from core.apply.progress import ApplicationResumeError
 from core.apply.run import GeneratedRun, IncompleteRunError
 from core.connections import ConnectionConfig, ConnectionConfigError
 
 # Exit codes: 1 for a failed or refused application, 2 for a target
-# configuration to fix, 130 for an interruption.
+# configuration to fix, 3 for an application by pieces that left committed
+# pieces on the target, 130 for an interruption.
 EXIT_FAILED = 1
 EXIT_CONFIGURATION = 2
+EXIT_PARTIAL = 3
 EXIT_INTERRUPTED = 130
+
+CONSTRAINTS_WARNING = (
+    '[AVISO] As restrições do destino podem estar suspensas: a preparação foi confirmada e a finalização não terminou.'
+)
 
 
 class TargetConnectionError(Exception):
@@ -65,10 +73,15 @@ def run_application(
     on_error: str = None,
     log: Callable[[str], None] = None,
     open_session: Callable = None,
+    commit: str = None,
+    resume: str = None,
+    discard_incomplete: bool = False,
 ) -> int:
     """Apply ``run_dir`` to the target of ``config`` and return the process exit code.
 
-    ``log`` defaults to ``print``. ``open_session`` replaces the real connection in tests.
+    ``commit`` is the commit unit and ``resume`` the application folder to
+    resume. ``log`` defaults to ``print``. ``open_session`` replaces the real
+    connection in tests.
     """
 
     log = log or print
@@ -82,35 +95,51 @@ def run_application(
             open_session or session_opener(adapter_class, config),
             mode=mode,
             on_error=on_error,
+            commit=commit,
+            resume=resume,
+            discard_incomplete=discard_incomplete,
             log=log,
         )
     except ConnectionConfigError as exc:
         log(f'[ERRO] {exc}')
         return EXIT_CONFIGURATION
-    except (IncompleteRunError, AdapterResolutionError, CapabilityError) as exc:
+    except (IncompleteRunError, AdapterResolutionError, CapabilityError, ApplicationResumeError, ValueError) as exc:
         log(f'[ERRO] {exc}')
         return EXIT_FAILED
 
     log(f'Destino ({run.target_adapter}): {target_label(config)}')
-    log(f'Modo: {mode}, política de erro: {applier.on_error}')
+    if resume:
+        settings = f'política de erro: {applier.on_error}, commit: {applier.commit}' if applier.commit else (
+            'política de erro e commit da primeira tentativa'
+        )
+        log(f'Modo: {mode}, {settings}, retomando {resume}')
+    elif applier.by_pieces:
+        log(f'Modo: {mode}, política de erro: {applier.on_error}, commit: {applier.commit}')
+    else:
+        log(f'Modo: {mode}, política de erro: {applier.on_error}')
 
     try:
         report = applier.apply()
-    except (TargetConnectionError, ConnectionConfigError) as exc:
+    except (TargetConnectionError, ConnectionConfigError, ApplicationResumeError) as exc:
         log(f'[ERRO] {exc}')
         return EXIT_FAILED
     except KeyboardInterrupt:
-        log('[ERRO] Aplicação interrompida. A transação foi desfeita.')
+        report = applier.report
+        if report is not None and report.result == PARTIAL:
+            log('[ERRO] Aplicação interrompida. O trecho em andamento foi desfeito; os trechos confirmados continuam no destino.')
+            _log_partial(report, run.run_dir, log)
+        else:
+            log('[ERRO] Aplicação interrompida. A transação foi desfeita.')
         return EXIT_INTERRUPTED
     except Exception as exc:
         log(f'[ERRO] {exc}')
         log(traceback.format_exc())
         return EXIT_FAILED
 
-    return log_report_summary(report, log)
+    return log_report_summary(report, log, run.run_dir)
 
 
-def log_report_summary(report, log: Callable[[str], None]) -> int:
+def log_report_summary(report, log: Callable[[str], None], run_dir: str = None) -> int:
     """Show the result of an application report and return the exit code."""
 
     log(f'Resultado: {report.result}. {RESULT_MESSAGES[report.result]}.')
@@ -118,7 +147,27 @@ def log_report_summary(report, log: Callable[[str], None]) -> int:
         log(f'Motivo: {report.failure}')
     log(f'Comandos com erro: {report.error_count}')
     log(f'Relatório: {report.directory}')
+    if report.result == PARTIAL:
+        _log_partial(report, run_dir, log)
+        return EXIT_PARTIAL
     return EXIT_FAILED if report.result == FAILED else 0
+
+
+def _log_partial(report, run_dir: str, log: Callable[[str], None]):
+    pieces = report.pieces or {}
+    last = pieces.get('last') or {}
+    task = f" ({last['task']})" if last.get('task') else ''
+    log(f"Trechos confirmados: {pieces.get('committed')} de {pieces.get('total')}; "
+        f"o último foi {last.get('file')}, trecho {last.get('piece')}{task}.")
+    if getattr(report, 'constraints_may_be_suspended', False):
+        log(CONSTRAINTS_WARNING)
+    if run_dir:
+        log(f'Para retomar: python3 Aplicar.py {_display_path(run_dir)} --resume {os.path.basename(report.directory)}')
+
+
+def _display_path(path: str) -> str:
+    relative = os.path.relpath(path)
+    return path if relative.startswith('..') else relative
 
 
 def _config_for_run(config: ConnectionConfig, adapter: str, adapter_class) -> ConnectionConfig:

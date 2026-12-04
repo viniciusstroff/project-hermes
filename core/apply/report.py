@@ -80,6 +80,8 @@ class ApplicationReport:
         self.pieces = None
         self.attempts = []
         self.notes = []
+        # A partial application by pieces that confirmed the prepare phase and not the finalize phase.
+        self.constraints_may_be_suspended = False
 
         self._clock = clock
         self.started_at = clock()
@@ -206,6 +208,7 @@ class ApplicationReport:
             'pieces': self.pieces,
             'attempts': self.attempts,
             'notes': self.notes,
+            'constraints_may_be_suspended': self.constraints_may_be_suspended,
         }
 
 

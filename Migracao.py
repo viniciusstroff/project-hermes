@@ -3,6 +3,7 @@ Ponto de entrada unificado para migrações V1→V2.
 
 Uso:
     python3 Migracao.py <cliente> [--debug [quantidade]] [--apply | --dry-run] [--on-error stop|continue]
+                        [--commit single|phase|task] [--discard-incomplete]
                         [--output file|direct|hybrid] [--workers N] [--worker-mode thread|process]
                         [--resume TIMESTAMP [--rerun TAREFA]]
 
@@ -11,12 +12,15 @@ Exemplos:
     python3 Migracao.py Acme --debug 100
     python3 Migracao.py Acme --dry-run
     python3 Migracao.py Acme --apply
+    python3 Migracao.py Acme --apply --commit task
     python3 Migracao.py Acme --output hybrid --dry-run
     python3 Migracao.py Acme --workers 4
     python3 Migracao.py Acme --resume 20261126-101500
 
 Com --apply ou --dry-run, a execução gerada é aplicada no destino das chaves
 TARGET_* do .env do cliente, a mesma conexão que a geração consulta. Com
+--commit phase ou task, a aplicação confirma por artefato ou por trecho; uma
+aplicação que falhou é retomada pelo Aplicar.py --resume. Com
 --output direct ou hybrid, os comandos rodam no destino durante a geração,
 numa transação só, e nada é aplicado depois. Com --workers maior que 1, as
 tarefas declaradas com @task de uma mesma sequência geram ao mesmo tempo. Com
@@ -36,6 +40,7 @@ _rootdir = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, _rootdir)
 
 from core.apply import APPLY, CONTINUE, DRY_RUN, STOP
+from core.apply.execution import COMMIT_UNITS, PHASE, SINGLE, TASK
 from core.apply.cli import log_report_summary, run_application
 from core.adapters.registry import AdapterResolutionError
 from core.checkpoint import CheckpointError, ResumeSettings, resume_settings
@@ -93,6 +98,18 @@ def parse_args(argv=None):
         help='política de erro da aplicação; exige --apply ou --dry-run',
     )
     parser.add_argument(
+        '--commit',
+        choices=COMMIT_UNITS,
+        help=f'{SINGLE} aplica tudo numa transação (padrão); {PHASE} confirma cada artefato; '
+             f'{TASK} confirma cada trecho; exige --apply e --output file',
+    )
+    parser.add_argument(
+        '--discard-incomplete',
+        action='store_true',
+        help='descarta uma aplicação por trechos que não terminou no destino, em vez de recusar; '
+             'exige --apply ou --dry-run',
+    )
+    parser.add_argument(
         '--output',
         choices=(FILE_OUTPUT, DIRECT_OUTPUT, HYBRID_OUTPUT),
         default=FILE_OUTPUT,
@@ -134,6 +151,12 @@ def parse_args(argv=None):
         parser.error('--workers precisa ser 1 ou mais')
     if args.on_error and not args.application:
         parser.error('--on-error exige --apply ou --dry-run')
+    if args.commit and args.application != APPLY:
+        parser.error('--commit exige --apply')
+    if args.commit not in (None, SINGLE) and args.output != FILE_OUTPUT:
+        parser.error(f'--commit {args.commit} exige --output file: o output direto aplica numa transação só')
+    if args.discard_incomplete and not args.application:
+        parser.error('--discard-incomplete exige --apply ou --dry-run')
     if args.output != FILE_OUTPUT and not args.application:
         parser.error(f'--output {args.output} executa no destino e exige --apply ou --dry-run')
     return args
@@ -156,7 +179,8 @@ def generate(migration, debug_limit):
     migration.run()
 
 
-def apply_generated_run(migration, mode: str, on_error: str = None, log=print) -> int:
+def apply_generated_run(migration, mode: str, on_error: str = None, log=print, commit: str = None,
+                        discard_incomplete: bool = False) -> int:
     # The artifacts are only complete on disk after the output is closed.
     migration.context.close()
     try:
@@ -164,7 +188,10 @@ def apply_generated_run(migration, mode: str, on_error: str = None, log=print) -
     except ConnectionConfigError as exc:
         log(f'[ERRO] {exc}')
         return 1
-    return run_application(migration.artifacts.run_dir, target, mode, on_error, log=log)
+    return run_application(
+        migration.artifacts.run_dir, target, mode, on_error, log=log,
+        commit=commit, discard_incomplete=discard_incomplete,
+    )
 
 
 def report_direct_run(migration, log=None) -> int:
@@ -187,6 +214,7 @@ def main(argv=None) -> int:
         args.output,
         args.application if direct else None,
         args.on_error if direct else None,
+        discard_incomplete=args.discard_incomplete,
     )
 
     try:
@@ -208,7 +236,9 @@ def main(argv=None) -> int:
         return report_direct_run(migration)
     if args.application is None:
         return 0
-    return apply_generated_run(migration, args.application, args.on_error)
+    return apply_generated_run(
+        migration, args.application, args.on_error, commit=args.commit, discard_incomplete=args.discard_incomplete,
+    )
 
 
 if __name__ == '__main__':

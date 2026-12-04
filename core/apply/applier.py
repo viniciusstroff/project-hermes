@@ -54,8 +54,11 @@ from core.apply.progress import (
 )
 from core.apply.report import REPORTS_DIR, ApplicationReport
 from core.apply.run import GeneratedRun, IncompleteRunError
+from core.artifacts import PHASES
 
 DEFAULT_PROGRESS_EVERY = 50000
+# The phase that suspends the constraints of the target; the last one resumes them.
+PREPARE_PHASE = 'prepare_target'
 
 PIECE_WARNING = (
     'Commit por {unit}: cada trecho fica no destino quando é confirmado. O TRUNCATE da preparação fica '
@@ -362,6 +365,11 @@ class ArtifactApplier:
             self._log(f'[AVISO] Aplicação incompleta descartada: {name}')
 
     def _finish(self, report: ApplicationReport, attempt: '_Attempt', result: str, failure: str = None):
+        if result == PARTIAL and self.capabilities.suspend_constraints:
+            last = (report.pieces or {}).get('last')
+            phases = {artifact.name: artifact.phase for artifact in self.run.artifacts}
+            if last and PHASES.index(phases[last['file']]) >= PHASES.index(PREPARE_PHASE):
+                report.constraints_may_be_suspended = True
         if attempt.progress is not None:
             attempt.progress.finish(result, failure)
             report.attempts = attempt.progress.attempts

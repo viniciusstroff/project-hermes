@@ -45,7 +45,17 @@ from core.apply import APPLY, CONTINUE, DRY_RUN, STOP, ArtifactApplier
 from core.apply.cli import TargetConnectionError, run_application, session_opener, target_label
 from core.adapters.registry import AdapterResolutionError
 from core.connections import ConnectionConfig, ConnectionConfigError, target_connection
-from tests.apply_fakes import Clock, FakeConnection, make_run, session_of
+from tests.apply_fakes import (
+    LOAD,
+    PREPARE,
+    SETUP,
+    Clock,
+    FakeConnection,
+    FakeServer,
+    make_run,
+    make_task_run,
+    session_of,
+)
 
 ENVIRON = {
     'TARGET_HOST': 'target-db',
@@ -194,6 +204,89 @@ class RunApplicationTest(unittest.TestCase):
         self.assertEqual(connection.log[-1], '<rollback>')
 
 
+class PieceApplicationCliTest(unittest.TestCase):
+    LAYOUT = {
+        SETUP: [(None, '-- abertura\n')],
+        PREPARE: [(None, 'TRUNCATE a;\n')],
+        LOAD: [('courses', 'INSERT INTO courses VALUES (1);\n'), ('students', 'INSERT INTO students VALUES (1);\n')],
+    }
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.run_dir = make_task_run(self._tmpdir.name, self.LAYOUT)
+        self.server = FakeServer()
+        self.messages = []
+
+    def run_with(self, connection=None, **options):
+        connection = connection or FakeConnection(server=self.server)
+        return run_application(
+            self.run_dir, target_connection(ENVIRON), options.pop('mode', APPLY), options.pop('on_error', None),
+            log=self.messages.append, open_session=session_of(connection), **options,
+        )
+
+    def partial(self):
+        connection = FakeConnection(server=self.server, failures={'students': ('falhou', '23505')})
+        code = self.run_with(connection, commit='task')
+        self.assertEqual(code, 3)
+        return next(message for message in self.messages if message.startswith('Para retomar:'))
+
+    def test_partial_exits_with_3_and_shows_how_to_resume(self):
+        resume = self.partial()
+
+        self.assertIn('Modo: apply, política de erro: stop, commit: task', self.messages)
+        self.assertTrue(any(message.startswith('Commit por task:') for message in self.messages))
+        self.assertIn('Resultado: partial. ROLLBACK do trecho em andamento; os trechos confirmados continuam no destino.',
+                      self.messages)
+        self.assertIn('Trechos confirmados: 3 de 4; o último foi 03_load_transformed_data.sql, trecho 1 (courses).',
+                      self.messages)
+        self.assertIn('[AVISO] As restrições do destino podem estar suspensas', '\n'.join(self.messages))
+        self.assertRegex(resume, r'^Para retomar: python3 Aplicar.py .*20261124-100000 --resume \d{8}-\d{6}-apply$')
+
+    def test_resume_from_the_command_line(self):
+        folder = self.partial().rsplit(' ', 1)[1]
+        self.messages.clear()
+
+        code = self.run_with(resume=folder)
+
+        self.assertEqual(code, 0)
+        self.assertIn(f'Modo: apply, política de erro: stop, commit: task, retomando {folder}', self.messages)
+        self.assertIn('Resultado: committed. COMMIT executado, carga gravada no destino.', self.messages)
+
+    def test_new_application_over_an_incomplete_one(self):
+        folder = self.partial().rsplit(' ', 1)[1]
+        self.messages.clear()
+
+        code = self.run_with()
+
+        self.assertEqual(code, 1)
+        reason = next(message for message in self.messages if message.startswith('Motivo:'))
+        self.assertIn(f'--resume {folder}', reason)
+        self.assertEqual(self.run_with(discard_incomplete=True), 0)
+
+    def test_resume_refused_before_connecting(self):
+        connect = Mock()
+
+        code = run_application(
+            self.run_dir, target_connection(ENVIRON), APPLY, log=self.messages.append, open_session=connect,
+            resume='20261124-999999-apply', commit='single',
+        )
+
+        self.assertEqual(code, 1)
+        self.assertTrue(self.messages[-1].startswith('[ERRO] uma aplicação com --commit single'))
+        connect.assert_not_called()
+
+    def test_interruption_by_piece(self):
+        connection = FakeConnection(server=self.server, interrupt_on='students')
+
+        code = self.run_with(connection, commit='task')
+
+        self.assertEqual(code, 130)
+        self.assertIn('[ERRO] Aplicação interrompida. O trecho em andamento foi desfeito; '
+                      'os trechos confirmados continuam no destino.', self.messages)
+        self.assertTrue(self.messages[-1].startswith('Para retomar:'))
+
+
 class ApplierProgressTest(unittest.TestCase):
     def test_logs_each_artifact_and_periodic_progress(self):
         messages = []
@@ -244,6 +337,27 @@ class AplicarArgumentsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         run_dir, config, mode, on_error = run.call_args.args
         self.assertEqual((run_dir, config.get('host'), mode, on_error), ('runs/x', 'target-db', DRY_RUN, STOP))
+        self.assertEqual(run.call_args.kwargs, {'commit': None, 'resume': None, 'discard_incomplete': False})
+
+    def test_commit_resume_and_discard(self):
+        args = Aplicar.parse_args(['runs/x', '--commit', 'task', '--discard-incomplete'])
+        self.assertEqual((args.commit, args.resume, args.discard_incomplete), ('task', None, True))
+
+        with patch.object(Aplicar, 'run_application', return_value=3) as run:
+            code = Aplicar.main(['runs/x', '--resume', '20261124-101500-apply'], environ=ENVIRON)
+        self.assertEqual(code, 3)
+        self.assertEqual(run.call_args.kwargs['resume'], '20261124-101500-apply')
+
+    def test_refused_combinations(self):
+        for argv in (
+            ['runs/x', '--dry-run', '--commit', 'task'],
+            ['runs/x', '--dry-run', '--resume', 'p'],
+            ['runs/x', '--resume', 'p', '--discard-incomplete'],
+            ['runs/x', '--commit', 'tarefa'],
+        ):
+            with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
+                Aplicar.parse_args(argv)
+        self.assertEqual(Aplicar.parse_args(['runs/x', '--dry-run', '--commit', 'single']).commit, 'single')
 
 
 class MigracaoArgumentsTest(unittest.TestCase):
@@ -263,6 +377,20 @@ class MigracaoArgumentsTest(unittest.TestCase):
 
     def test_rejects_apply_with_dry_run_and_policy_without_application(self):
         for argv in (['Acme', '--apply', '--dry-run'], ['Acme', '--on-error', CONTINUE]):
+            with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
+                Migracao.parse_args(argv)
+
+    def test_commit_and_discard(self):
+        args = Migracao.parse_args(['Acme', '--apply', '--commit', 'task', '--discard-incomplete'])
+        self.assertEqual((args.commit, args.discard_incomplete), ('task', True))
+        self.assertTrue(Migracao.parse_args(['Acme', '--dry-run', '--discard-incomplete']).discard_incomplete)
+
+        for argv in (
+            ['Acme', '--commit', 'task'],
+            ['Acme', '--dry-run', '--commit', 'task'],
+            ['Acme', '--apply', '--output', 'direct', '--commit', 'task'],
+            ['Acme', '--discard-incomplete'],
+        ):
             with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit):
                 Migracao.parse_args(argv)
 

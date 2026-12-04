@@ -3,14 +3,22 @@ Aplica no banco de destino os artefatos de uma execução gerada pelo Migracao.p
 
 Uso:
     python3 Aplicar.py <run_dir> [--dry-run] [--on-error stop|continue]
+                       [--commit single|phase|task] [--resume PASTA] [--discard-incomplete]
 
 Exemplos:
     python3 Aplicar.py runs/Acme/20261124-153000 --dry-run
     python3 Aplicar.py runs/Acme/20261124-153000
+    python3 Aplicar.py runs/Acme/20261124-153000 --commit task
+    python3 Aplicar.py runs/Acme/20261124-153000 --resume 20261124-160000-apply
 
 O adapter de destino vem do manifest.json da execução. A conexão vem das
 variáveis TARGET_*, com os mesmos nomes do .env do cliente: TARGET_HOST,
 TARGET_PORT, TARGET_NAME, TARGET_USER e TARGET_PASS no PostgreSQL.
+
+Com --commit phase ou task, cada artefato ou trecho fica no destino quando
+é confirmado, com o progresso gravado no schema hermes do destino. Uma
+falha deixa a carga pela metade, e --resume continua do primeiro trecho
+que não foi confirmado.
 """
 
 import argparse
@@ -21,13 +29,14 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 from core.apply import APPLY, CONTINUE, DRY_RUN, STOP
 from core.apply.cli import run_application
+from core.apply.execution import COMMIT_UNITS, PHASE, SINGLE, TASK
 from core.connections import target_connection
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog='Aplicar.py',
-        description='Aplica os artefatos de comandos/ de uma execução no destino, em transação única.',
+        description='Aplica os artefatos de comandos/ de uma execução no destino.',
     )
     parser.add_argument('run_dir', help='pasta da execução, por exemplo runs/Acme/20261124-153000')
     parser.add_argument(
@@ -41,14 +50,40 @@ def parse_args(argv=None):
         help=f'{STOP} desfaz tudo no primeiro erro (padrão do apply); '
              f'{CONTINUE} registra o erro e segue (padrão do dry run quando o destino tem savepoint)',
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        '--commit',
+        choices=COMMIT_UNITS,
+        help=f'{SINGLE} faz tudo numa transação (padrão); {PHASE} confirma cada artefato; '
+             f'{TASK} confirma cada trecho do checkpoint da geração',
+    )
+    parser.add_argument(
+        '--resume',
+        metavar='PASTA',
+        help='retoma a aplicação de aplicacoes/PASTA do primeiro trecho que não foi confirmado',
+    )
+    parser.add_argument(
+        '--discard-incomplete',
+        action='store_true',
+        help='descarta uma aplicação por trechos que não terminou no destino, em vez de recusar',
+    )
+    args = parser.parse_args(argv)
+    if args.dry_run and args.commit not in (None, SINGLE):
+        parser.error(f'--dry-run termina em ROLLBACK e só aceita --commit {SINGLE}')
+    if args.dry_run and args.resume:
+        parser.error('--resume retoma um apply: o dry run não deixa trechos no destino')
+    if args.resume and args.discard_incomplete:
+        parser.error('--discard-incomplete não combina com --resume: a retomada continua a aplicação incompleta')
+    return args
 
 
 def main(argv=None, environ=None) -> int:
     args = parse_args(argv)
     mode = DRY_RUN if args.dry_run else APPLY
     config = target_connection(os.environ if environ is None else environ)
-    return run_application(args.run_dir, config, mode, args.on_error)
+    return run_application(
+        args.run_dir, config, mode, args.on_error,
+        commit=args.commit, resume=args.resume, discard_incomplete=args.discard_incomplete,
+    )
 
 
 if __name__ == '__main__':
