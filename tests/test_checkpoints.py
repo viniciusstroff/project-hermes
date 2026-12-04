@@ -49,6 +49,7 @@ from core.base_migration import BaseMigration
 from core.checkpoint import CHECKPOINT_FILE, Checkpoint, CheckpointError, ResumeSettings, resume_settings
 from core.compatible import CopyEntity
 from core.context import parallel_settings
+from core.operations import Native
 from core.parallel import ParallelSettings
 from core.queries import SourceQuery
 from core.strategies import Copy, Transform
@@ -294,6 +295,44 @@ class ResumeTest(CheckpointTestCase):
         self.assertEqual(checkpoint['status'], 'failed')
         self.assertEqual([mark['name'] for mark in checkpoint['phases']['load_transformed_data']['marks']],
                          ['courses', 'students'])
+
+
+class TaskWritesTest(CheckpointTestCase):
+    def test_marks_record_what_each_task_writes(self):
+        expected = {
+            'copy:holidays': {'entities': ['holidays'], 'native': False},
+            'courses': {'entities': ['courses'], 'native': False},
+            'students': {'entities': ['students'], 'native': False},
+            'teachers': {'entities': ['teachers'], 'native': False},
+            'enrollments': {'entities': ['enrollments'], 'native': False},
+        }
+        for workers in (1, 3):
+            with self.subTest(workers=workers):
+                artifacts = self.generate(self.clientdir(f'Escola{workers}'), workers=workers)
+                phases = self.checkpoint(artifacts)['phases']
+                writes = {
+                    mark['name']: mark['writes']
+                    for phase in ('copy_compatible_entities', 'load_transformed_data')
+                    for mark in phases[phase]['marks']
+                }
+                self.assertEqual(writes, expected)
+
+    def test_native_operation_marks_the_task(self):
+        class ComNative(Escola):
+            @task('teachers')
+            def insert_teachers(self):
+                Escola.RAN.append('teachers')
+                self.emit(Native('postgres', 'SELECT 1;'))
+
+        clientdir = self.clientdir()
+        with patch('core.context.connect_adapter', side_effect=connect), redirect_stdout(StringIO()):
+            migration = ComNative(clientdir)
+            migration.run()
+            migration.context.close()
+        marks = self.checkpoint(migration.context.artifacts)['phases']['load_transformed_data']['marks']
+
+        self.assertEqual(next(mark for mark in marks if mark['name'] == 'teachers')['writes'],
+                         {'entities': [], 'native': True})
 
 
 class CopyLoadResumeTest(CheckpointTestCase):

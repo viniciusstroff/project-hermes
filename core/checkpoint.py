@@ -511,7 +511,9 @@ class CheckpointedFileOutput(FileOutput):
         self._task_start = self.position
         self._task_start_sha256 = self._hash.copy().hexdigest()
 
-    def end_task(self, task, units, worker, started_at, finished_at, duration_seconds: float):
+    def end_task(self, task, units, worker, started_at, finished_at, duration_seconds: float, writes: dict = None):
+        """Record the mark of a merged task; ``writes`` is what it wrote, for the parallel application."""
+
         self._sync()
         self.checkpoint.record_mark(self.phase, {
             'name': task.name,
@@ -526,6 +528,7 @@ class CheckpointedFileOutput(FileOutput):
             'finished_at': _iso(finished_at),
             'duration': duration_seconds,
             'units': _jsonable(units),
+            'writes': writes,
         })
 
     # Internals ----------------------------------------------------------------

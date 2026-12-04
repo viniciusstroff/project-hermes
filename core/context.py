@@ -117,8 +117,9 @@ class MigrationContext:
     suspended_constraints: list = field(default_factory=list)
     _loaded_reference_maps: dict = field(default_factory=dict)
     _summary_logged: bool = False
-    # Name of the task running on this context with one worker.
+    # Name of the task running on this context with one worker, and what it writes.
     _running_task: str = None
+    _task_writes: object = None
     _warnings_logged: set = field(default_factory=set)
     _closed: bool = False
 
@@ -168,6 +169,8 @@ class MigrationContext:
             )
         if isinstance(operation, SuspendConstraints):
             self.suspended_constraints.append(operation.entities)
+        if self._task_writes is not None:
+            self._task_writes.record(operation)
         self.output.write(operation)
 
     def warn_once(self, key: str, message: str):

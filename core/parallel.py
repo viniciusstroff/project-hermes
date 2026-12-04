@@ -46,6 +46,28 @@ MAIN_WORKER = 'principal'
 # A task fills the load of an entity; preparation and finalization belong to their phases.
 TASK_OPERATIONS = (Insert, Comment, Native)
 
+
+class TaskWrites:
+    """What a task writes: the entities of its inserts, and whether it wrote anything else.
+
+    ``native`` is set by a ``Native`` operation or by a task that writes its
+    file directly (a native copy): the application cannot know what they
+    touch, so their pieces run alone.
+    """
+
+    def __init__(self, native: bool = False):
+        self.entities = set()
+        self.native = native
+
+    def record(self, operation):
+        if isinstance(operation, Insert):
+            self.entities.add(operation.entity)
+        elif isinstance(operation, Native):
+            self.native = True
+
+    def as_dict(self) -> dict:
+        return {'entities': sorted(self.entities), 'native': self.native}
+
 _RECORD_TIMEOUT = 0.2
 _PROCESS_JOIN_TIMEOUT = 30
 
@@ -158,6 +180,7 @@ class TaskContext:
         self._send = send
         self._cancelled = cancelled
         self._connect_source = connect_source
+        self.writes = TaskWrites(native=task.writes_segment)
         self.output = None
         if not task.writes_segment:
             self.output = FileOutput(_SegmentPath(segment_path), parent.target)
@@ -181,6 +204,7 @@ class TaskContext:
                 f"A tarefa '{self.task.name}' emitiu {type(operation).__name__}, que pertence à fase de "
                 'preparação ou de finalização. Uma tarefa só emite Insert, Comment e Native.'
             )
+        self.writes.record(operation)
         self.output.write(operation)
 
     def warn_once(self, key: str, message: str):
@@ -258,17 +282,19 @@ def _run_inline(context, task: Task):
     else:
         _end_block(context)
     context._running_task = task.name
+    context._task_writes = writes = TaskWrites(native=task.writes_segment)
     try:
         task.run(context)
     finally:
         context._running_task = None
+        context._task_writes = None
     if output is None:
         _end_block(context)
     finished = datetime.datetime.now()
     duration = time.monotonic() - clock
     if output is not None:
         units = [unit.checkpoint_dict() for unit in context.metrics.units[units_before:]]
-        output.end_task(task, units, MAIN_WORKER, started, finished, duration)
+        output.end_task(task, units, MAIN_WORKER, started, finished, duration, writes=writes.as_dict())
     context.metrics.task_finished(task.name, task.sequence, MAIN_WORKER, started, finished, duration)
 
 
@@ -378,6 +404,7 @@ def _execute(context, task: Task, segment_path: str, send, cancelled, connect_so
     exists = os.path.exists(segment_path)
     return {
         'units': units,
+        'writes': task_context.writes.as_dict(),
         'worker': worker,
         # Computed in the worker, so the checkpoint can reuse the segment on resume.
         'sha256': file_sha256(segment_path) if exists else None,
@@ -462,7 +489,10 @@ class _Coordinator:
                 except Exception as exc:
                     raise TaskFailedError(f"A tarefa '{task.name}' falhou ao entrar na fase: {_describe(exc)}") from exc
             if output is not None:
-                output.end_task(task, payload['units'], payload['worker'], started, finished, payload['duration'])
+                output.end_task(
+                    task, payload['units'], payload['worker'], started, finished, payload['duration'],
+                    writes=payload.get('writes'),
+                )
             if os.path.exists(path):
                 os.remove(path)
             self.context.metrics.adopt(payload['units'])
