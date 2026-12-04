@@ -26,6 +26,23 @@ from core.versions import check_server_version, postgres_version, version_text
 
 _cursor_counter = itertools.count(1)
 
+INSERT_LOAD = 'insert'
+COPY_LOAD = 'copy'
+
+# Base type of each column of the target tables, for the COPY load. The base type of a domain is the one its
+# input function reads with; arrays and other categories are kept as they are.
+_COLUMN_TYPES = (
+    'SELECT n.nspname, c.relname, a.attname, b.typname, b.typcategory '
+    'FROM pg_catalog.pg_attribute a '
+    'JOIN pg_catalog.pg_class c ON c.oid = a.attrelid '
+    'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '
+    'JOIN pg_catalog.pg_type t ON t.oid = a.atttypid '
+    "JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END "
+    "WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped "
+    "AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'hermes')"
+)
+_SEARCH_PATH = 'SELECT pg_catalog.current_schemas(false)'
+
 
 # Keys of SOURCE_<NAME>_* and TARGET_* that every PostgreSQL connection needs.
 REQUIRED_PARAMETERS = ('host', 'name', 'user')
@@ -149,12 +166,18 @@ class PostgresTargetAdapter:
     # pg_get_serial_sequence and the catalog queries of the target.
     supported_versions = (12,)
 
-    def __init__(self, dialect=None, connection=None):
+    def __init__(self, dialect=None, connection=None, load: str = INSERT_LOAD):
         self.dialect = dialect or PostgresDialect()
         self.connection = connection
+        self.load = load
         self._reader = None
         self._tables = None
         self._reads_closed = False
+        # For the COPY load: (schema, table, column) -> (type name, type category), and the search path.
+        self._column_types = None
+        self._search_path = ()
+        self._tables_with_columns = set()
+        self._schema_of = {}
 
     @classmethod
     def connect(cls, config):
@@ -197,6 +220,8 @@ class PostgresTargetAdapter:
         """
         if self.connection is not None and not self._reads_closed:
             self._catalog_tables()
+            if self.load == COPY_LOAD:
+                self._read_column_types()
         self._reads_closed = True
         rollback = getattr(self.connection, 'rollback', None)
         if rollback is not None:
@@ -208,6 +233,40 @@ class PostgresTargetAdapter:
                 'Target reads are closed: the target adapter cannot query the target '
                 'after the reference maps are loaded'
             )
+
+    def _read_column_types(self):
+        self._ensure_reads_open()
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute(_COLUMN_TYPES)
+            rows = [tuple(row.values()) if isinstance(row, dict) else tuple(row) for row in cursor.fetchall()]
+            cursor.execute(_SEARCH_PATH)
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+        self._column_types = {(schema, table, column): (name, category) for schema, table, column, name, category in rows}
+        self._tables_with_columns = {(schema, table) for schema, table, _ in self._column_types}
+        search_path = next(iter(row.values())) if isinstance(row, dict) else row[0]
+        self._search_path = tuple(search_path or ())
+        self._schema_of = {}
+
+    def column_type(self, entity: str, column: str):
+        """``(type name, type category)`` of a column of the target, or None when it is not in the catalog read.
+
+        An entity without schema is looked up in the search path of the target, as the server would.
+        """
+
+        if self._column_types is None:
+            return None
+        if '.' in entity:
+            schema, table = entity.split('.', 1)
+            return self._column_types.get((schema, table, column))
+        if entity not in self._schema_of:
+            self._schema_of[entity] = next(
+                (schema for schema in self._search_path if (schema, entity) in self._tables_with_columns), None,
+            )
+        schema = self._schema_of[entity]
+        return self._column_types.get((schema, entity, column)) if schema else None
 
     def _catalog_tables(self) -> list:
         if self._tables is None:
