@@ -31,6 +31,7 @@ from core.apply.execution import (
     run_command,
     summarize_file,
 )
+from core.apply.progress import application_id, check_incomplete
 from core.apply.report import GENERATION, ApplicationReport
 from core.artifacts import artifact_name
 
@@ -58,6 +59,7 @@ class DirectDatabaseOutput:
         log: Callable[[str], None] = None,
         target_label: str = None,
         report_clock=None,
+        discard_incomplete: bool = False,
     ):
         self.adapter = getattr(target, 'name', type(target).__name__)
         capabilities = getattr(target, 'capabilities', None)
@@ -71,6 +73,7 @@ class DirectDatabaseOutput:
         self.target = target
         self.run_dir = run_dir
         self.batch_size = batch_size
+        self.discard_incomplete = discard_incomplete
         self.report = None
         self._extension = target.artifact_format.extension
         self._open_session = open_session
@@ -180,10 +183,12 @@ class DirectDatabaseOutput:
         self.report = ApplicationReport(
             self.run_dir, self.mode, self.on_error, session.describe(), source=GENERATION, **self._report_options,
         )
+        self.report.application = application_id(self.run_dir, self.report.directory)
         self._log_start(session)
         # The session may know less than the declaration (a MongoDB server outside a replica set).
         self._guard(lambda: check_capabilities(session.capabilities, self.adapter, self.mode, self.on_error))
         session.begin()
+        self._guard(lambda: self._check_target(session))
         self._policy = POLICIES[self.on_error](session, self.report, self.batch_size)
 
         held, self._held = self._held, []
@@ -195,6 +200,18 @@ class DirectDatabaseOutput:
                 else:
                     self._run_lines(item)
             self._end_phase()
+
+    def _check_target(self, session):
+        """Refuse a target with an incomplete application by pieces, or discard it in this transaction."""
+
+        if not session.capabilities.progress:
+            return
+        discarded = check_incomplete(
+            session.read_progress(), session, self.report.application, self.run_dir, self.discard_incomplete,
+        )
+        for name in discarded:
+            self.report.notes.append(f'aplicação incompleta descartada: {name}')
+            self._log(f'[AVISO] Aplicação incompleta descartada: {name}')
 
     def _start_phase(self, phase: str):
         self._phase = phase

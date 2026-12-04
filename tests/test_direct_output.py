@@ -6,6 +6,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import astuple
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -43,7 +44,14 @@ sys.modules.setdefault('dotenv', dotenv)
 import Migracao
 from core.adapters.postgres import PostgresTargetAdapter
 from core.adapters.postgres_session import PostgresSession
-from core.application import ArtifactReadError, Capabilities, CapabilityError, Command, DeferredCommandError
+from core.application import (
+    ArtifactReadError,
+    Capabilities,
+    CapabilityError,
+    Command,
+    DeferredCommandError,
+    ProgressRecord,
+)
 from core.apply import APPLY, CONTINUE, DRY_RUN, STOP, ArtifactApplier, CommitFailedError, StatementFailedError
 from core.artifacts import ArtifactManager
 from core.context import (
@@ -57,8 +65,9 @@ from core.context import (
 )
 from core.operations import Clear, Comment, Insert, Native, ResetIdentity
 from core.outputs import FileOutput, MirrorOutput
+from core.apply.progress import IncompleteApplicationError
 from core.outputs.direct import DirectDatabaseOutput, find_direct_output
-from tests.apply_fakes import FakeConnection
+from tests.apply_fakes import FakeConnection, FakeServer
 
 TARGET = PostgresTargetAdapter()
 LOAD = '03_load_transformed_data.sql'
@@ -95,6 +104,48 @@ class DirectOutputTestCase(unittest.TestCase):
     def relatorio(self, output):
         with open(output.report.report_path, encoding='utf-8') as report_file:
             return json.load(report_file)
+
+
+class DirectOutputIncompleteTest(DirectOutputTestCase):
+    """The direct output is a new application: it refuses a target with an incomplete one."""
+
+    def incomplete_server(self):
+        server = FakeServer(control=True)
+        server.pieces.append(astuple(ProgressRecord(
+            application='Acme/20261124-100000/20261124-101500-apply', fingerprint={}, file='01_prepare_target.sql',
+            piece=1, task=None, start=0, end=12, last=False, state={}, position={}, counters={},
+        )))
+        return server
+
+    def test_refuses_before_running_anything(self):
+        connection = FakeConnection(server=self.incomplete_server())
+        output = self.output(connection)
+        output.open_phase('setup')
+
+        with self.assertRaises(IncompleteApplicationError) as raised:
+            output.open_phase('prepare_target')
+        output.finish(False)
+        output.close()
+
+        self.assertIn('Acme/20261124-100000/20261124-101500-apply', str(raised.exception))
+        self.assertIn('--discard-incomplete', str(raised.exception))
+        self.assertEqual(connection.committed, [])
+        self.assertEqual(output.report.result, 'failed')
+
+    def test_discard_goes_into_the_transaction(self):
+        server = self.incomplete_server()
+        connection = FakeConnection(server=server)
+        output = self.output(connection, discard_incomplete=True)
+        output.open_phase('setup')
+        output.open_phase('prepare_target')
+        output.write(Insert('students', {'id': 1}))
+        output.finish(True)
+        output.close()
+
+        self.assertEqual(output.report.result, 'committed')
+        self.assertEqual(server.discarded, {'Acme/20261124-100000/20261124-101500-apply': output.report.application})
+        self.assertIn('aplicação incompleta descartada: Acme/20261124-100000/20261124-101500-apply',
+                      output.report.notes)
 
 
 class DirectOutputTest(DirectOutputTestCase):

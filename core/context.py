@@ -39,6 +39,8 @@ class OutputSettings:
     output: str = FILE_OUTPUT
     mode: str = None
     on_error: str = None
+    # Discard an incomplete application by pieces found on the target, instead of refusing it.
+    discard_incomplete: bool = False
 
     def __post_init__(self):
         if self.output not in OUTPUTS:
@@ -358,6 +360,7 @@ def _build_output(settings: OutputSettings, artifacts, target, target_config, lo
         artifacts.run_dir,
         settings.mode,
         settings.on_error,
+        discard_incomplete=settings.discard_incomplete,
         log=logger.print_log,
         target_label=target_label(target_config),
     )
