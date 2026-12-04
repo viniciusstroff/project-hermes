@@ -31,7 +31,7 @@ After each task is merged into its phase artifact, the generation SHALL flush an
 - **THEN** the resume is refused with a message naming the phase and the position
 
 ### Requirement: Resume refuses an incompatible run
-The checkpoint SHALL record a fingerprint of the run: a hash of the source files of `core/`, adapters and server versions, connection descriptions without passwords plus a hash of the URI, debug limit, output type and format, a hash of the loaded reference maps and the target catalog used to render `SuspendConstraints`. A resume with a different fingerprint SHALL be refused, naming what changed. The number of workers SHALL NOT be part of the fingerprint.
+The checkpoint SHALL record a fingerprint of the run: a hash of the source files of `core/`, adapters and server versions, connection descriptions without passwords plus a hash of the URI, debug limit, output type, format and load mode, a hash of the loaded reference maps and the target catalog used to render `SuspendConstraints`. A resume with a different fingerprint SHALL be refused, naming what changed. The number of workers SHALL NOT be part of the fingerprint.
 
 #### Scenario: Reference map changed
 - **WHEN** a row of the reference map `student_statuses` changed in the target between the failure and the resume
@@ -40,6 +40,10 @@ The checkpoint SHALL record a fingerprint of the run: a hash of the source files
 #### Scenario: Different number of workers
 - **WHEN** a generation fails with 4 workers and resumes with 2
 - **THEN** the resume goes on
+
+#### Scenario: Different load mode
+- **WHEN** a generation fails with `TARGET_LOAD=insert` and resumes with `TARGET_LOAD=copy`
+- **THEN** the resume is refused, naming the output
 
 ### Requirement: Changed task code is reported and can be rerun
 A finished task whose method code changed SHALL produce a warning with its name and SHALL NOT run again by itself. `--rerun <name>` SHALL cut the phase at the start of that task, so the task and every task after it in the phase run again.
@@ -75,4 +79,11 @@ When the generation succeeds, the remaining segments SHALL be removed and `check
 #### Scenario: Interrupted generation
 - **WHEN** the operator presses Ctrl+C during the load phase
 - **THEN** the manifest status is `failed` and `checkpoint.json` lists the tasks merged so far
+
+### Requirement: Resume replays COPY blocks byte for byte
+With `TARGET_LOAD=copy`, the artifacts of a resumed generation SHALL have the same bytes as those of a clean generation, and the skip mode SHALL compare the text the renderer gives out, closing any open block before it checks the position of a confirmed task.
+
+#### Scenario: Resume with COPY blocks
+- **WHEN** a generation with `TARGET_LOAD=copy` fails in the third task and resumes
+- **THEN** the phase artifacts have the same bytes as those of a clean generation
 
