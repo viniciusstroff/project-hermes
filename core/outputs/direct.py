@@ -16,6 +16,7 @@ import io
 import os
 from typing import Callable
 
+from core.adapters.target_adapter import INSERT_LOAD
 from core.application import CapabilityError, check_capabilities
 from core.apply.execution import (
     DEFAULT_BATCH_SIZE,
@@ -67,6 +68,10 @@ class DirectDatabaseOutput:
             raise CapabilityError(f"O adapter '{self.adapter}' não executa comandos no destino: falta session().")
         if batch_size < 1:
             raise ValueError('batch_size precisa ser maior que zero')
+        if getattr(target, 'load', INSERT_LOAD) != INSERT_LOAD:
+            raise CapabilityError(
+                f"O output direto não aceita TARGET_LOAD={target.load}: ele executa cada comando antes de o write() voltar."
+            )
 
         self._mode, self.on_error = resolve_mode(mode, on_error, capabilities, self.adapter)
         self.mode = mode

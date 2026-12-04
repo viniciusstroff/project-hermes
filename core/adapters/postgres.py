@@ -3,8 +3,10 @@ from typing import Any
 
 from core.adapters.ownership import claim
 from core.adapters.pg_dump import PgDumpCopy
+from core.adapters.postgres_copy import CopyRenderer
 from core.adapters.postgres_session import CAPABILITIES, PostgresSession
 from core.adapters.sql_source import SqlSourceAdapter
+from core.adapters.target_adapter import COPY_LOAD, INSERT_LOAD, PlainRenderer, target_load
 from core.artifacts import ArtifactFormat
 from core.connections import ConnectionConfigError
 from core.dialects import PostgresDialect
@@ -25,9 +27,6 @@ from core.sql import SqlLiteral
 from core.versions import check_server_version, postgres_version, version_text
 
 _cursor_counter = itertools.count(1)
-
-INSERT_LOAD = 'insert'
-COPY_LOAD = 'copy'
 
 # Base type of each column of the target tables, for the COPY load. The base type of a domain is the one its
 # input function reads with; arrays and other categories are kept as they are.
@@ -165,6 +164,7 @@ class PostgresTargetAdapter:
     required_parameters = REQUIRED_PARAMETERS
     # pg_get_serial_sequence and the catalog queries of the target.
     supported_versions = (12,)
+    load_modes = (INSERT_LOAD, COPY_LOAD)
 
     def __init__(self, dialect=None, connection=None, load: str = INSERT_LOAD):
         self.dialect = dialect or PostgresDialect()
@@ -181,7 +181,8 @@ class PostgresTargetAdapter:
 
     @classmethod
     def connect(cls, config):
-        adapter = cls(connection=_connect(config))
+        load = target_load(config, cls.name, cls.load_modes)
+        adapter = cls(connection=_connect(config), load=load)
         try:
             check_server_version(
                 config.prefix, cls.name, 'target', postgres_version(getattr(adapter.connection, 'server_version', None)),
@@ -288,6 +289,26 @@ class PostgresTargetAdapter:
         return self._tables
 
     # Rendering -------------------------------------------------------------
+
+    def renderer(self):
+        """A new renderer for one output: COPY blocks with the COPY load, one INSERT per row otherwise."""
+
+        return CopyRenderer(self) if self.load == COPY_LOAD else PlainRenderer(self)
+
+    def copy_header(self, operation: Insert) -> str:
+        columns = ', '.join(self._quote(column) for column in operation.values)
+        return f'COPY {self._quote(operation.entity)} ({columns}) FROM stdin;\n'
+
+    def copy_row(self, operation: Insert) -> str:
+        """Row of a COPY block in text format, read by each column as the INSERT literal would be."""
+
+        fields = []
+        for column, value in operation.values.items():
+            try:
+                fields.append(self.dialect.copy_value(value, self.column_type(operation.entity, column)))
+            except UnsupportedValueError as exc:
+                raise ValueSerializationError(operation.entity, column, type(value).__name__, str(exc)) from exc
+        return '\t'.join(fields) + '\n'
 
     def render(self, operation) -> list:
         renderer = self._RENDERERS.get(type(operation))

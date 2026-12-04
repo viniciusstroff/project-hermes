@@ -2,13 +2,22 @@
 
 import datetime
 import math
+import os
+import tempfile
 import unittest
 import uuid
 from decimal import Decimal
 
-from core.adapters.postgres import COPY_LOAD, PostgresTargetAdapter
+from core.adapters.postgres import PostgresTargetAdapter
+from core.adapters.postgres_copy import END_OF_DATA, CopyRenderer
+from core.adapters.target_adapter import COPY_LOAD
+from core.artifacts import ArtifactManager
+from core.connections import ConnectionConfig, ConnectionConfigError
 from core.dialects.base import UnsupportedValueError
 from core.dialects.postgres import PostgresDialect
+from core.operations import Comment, Insert, ValueSerializationError
+from core.outputs import FileOutput
+from core.sql import SqlLiteral
 
 INTEGER = ('int4', 'N')
 BIGINT = ('int8', 'N')
@@ -165,6 +174,187 @@ class ColumnTypeTest(unittest.TestCase):
 
         self.assertIsNone(adapter.column_type('courses', 'id'))
         self.assertFalse(any('pg_attribute' in sql for sql in connection.executed))
+
+
+def copy_adapter():
+    adapter = PostgresTargetAdapter(connection=CatalogConnection(), load=COPY_LOAD)
+    adapter.close_reads()
+    return adapter
+
+
+def course(number, name=None):
+    return Insert('courses', {'id': number, 'name': name if name is not None else f'Curso {number}'})
+
+
+class CopyRendererTest(unittest.TestCase):
+    def setUp(self):
+        self.adapter = copy_adapter()
+
+    def renderer(self, **options):
+        return CopyRenderer(self.adapter, **options)
+
+    def run_all(self, renderer, operations):
+        out = []
+        for operation in operations:
+            out.extend(renderer.feed(operation))
+        return out + renderer.close()
+
+    def test_short_sequence_goes_out_as_inserts(self):
+        out = self.run_all(self.renderer(), [course(1), course(2)])
+
+        self.assertEqual(out, [
+            "INSERT INTO courses (id, name) VALUES (1, 'Curso 1');\n",
+            "INSERT INTO courses (id, name) VALUES (2, 'Curso 2');\n",
+        ])
+
+    def test_minimum_rows_open_a_block_that_stays_open(self):
+        renderer = self.renderer()
+        out = []
+        for number in (1, 2, 3, 4):
+            out.extend(renderer.feed(course(number)))
+
+        self.assertEqual(out, [
+            'COPY courses (id, name) FROM stdin;\n',
+            '1\tCurso 1\n', '2\tCurso 2\n', '3\tCurso 3\n', '4\tCurso 4\n',
+        ])
+        self.assertEqual(renderer.close(), [END_OF_DATA])
+
+    def test_block_size(self):
+        out = self.run_all(self.renderer(block_rows=4, min_rows=3), [course(number) for number in range(1, 10)])
+
+        self.assertEqual(out[:6], ['COPY courses (id, name) FROM stdin;\n', '1\tCurso 1\n', '2\tCurso 2\n',
+                                   '3\tCurso 3\n', '4\tCurso 4\n', END_OF_DATA])
+        self.assertEqual(out[6:12], ['COPY courses (id, name) FROM stdin;\n', '5\tCurso 5\n', '6\tCurso 6\n',
+                                     '7\tCurso 7\n', '8\tCurso 8\n', END_OF_DATA])
+        self.assertEqual(out[12:], ["INSERT INTO courses (id, name) VALUES (9, 'Curso 9');\n"])
+
+    def test_other_entity_columns_or_operation_end_the_block(self):
+        others = [
+            Insert('pedidos', {'total': 5}),
+            Insert('courses', {'id': 9}),
+            Comment('OUTRA'),
+            Insert('courses', {'id': 9, 'name': SqlLiteral("upper('x')")}),
+        ]
+        for other in others:
+            with self.subTest(other=other):
+                out = self.run_all(self.renderer(), [course(1), course(2), course(3), other])
+                self.assertEqual(out[4], END_OF_DATA)
+                self.assertNotIn(END_OF_DATA, out[5:])
+                self.assertFalse(out[5].startswith('COPY'))
+
+    def test_a_bad_value_fails_its_operation_and_loses_nothing(self):
+        renderer = self.renderer()
+        out = list(renderer.feed(course(1)))
+
+        with self.assertRaises(ValueSerializationError) as raised:
+            renderer.feed(Insert('courses', {'id': Decimal('2.5'), 'name': 'x'}))
+        self.assertIn('courses.id (Decimal)', str(raised.exception))
+
+        for number in (2, 3):
+            out.extend(renderer.feed(course(number)))
+        out.extend(renderer.close())
+        self.assertEqual(out, ['COPY courses (id, name) FROM stdin;\n', '1\tCurso 1\n', '2\tCurso 2\n',
+                               '3\tCurso 3\n', END_OF_DATA])
+
+    def test_a_bad_other_operation_keeps_the_held_rows(self):
+        renderer = self.renderer()
+        renderer.feed(course(1))
+
+        with self.assertRaises(TypeError):
+            renderer.feed(object())
+
+        self.assertEqual(renderer.close(), ["INSERT INTO courses (id, name) VALUES (1, 'Curso 1');\n"])
+
+    def test_rows_read_back_as_the_values(self):
+        names = ["D'ÁVILA", 'barra \\ e tab\t', 'linha 1\r\nlinha 2', None]
+        inserts = [Insert('courses', {'id': number, 'name': name}) for number, name in enumerate(names, 1)]
+        out = self.run_all(self.renderer(), inserts)
+
+        rows = [line.rstrip('\n').split('\t') for line in out[1:-1]]
+        self.assertEqual([decode_field(row[1]) for row in rows], names)
+
+
+class CopyFileOutputTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        clientdir = os.path.join(self.tmp.name, 'Escola')
+        os.makedirs(clientdir)
+        self.artifacts = ArtifactManager(clientdir, timestamp='20261204-100000')
+        self.output = FileOutput(self.artifacts, copy_adapter(), buffer_size=2)
+
+    def text(self, phase='load_transformed_data'):
+        with open(self.artifacts.command_path(phase, 'sql'), encoding='utf-8', newline='') as artifact:
+            return artifact.read()
+
+    def test_full_buffer_does_not_end_the_block(self):
+        self.output.open_phase('load_transformed_data')
+        for number in range(1, 8):
+            self.output.write(course(number))
+        self.output.close()
+
+        text = self.text()
+        self.assertEqual(text.count('COPY courses'), 1)
+        self.assertEqual(text.count(END_OF_DATA), 1)
+
+    def test_phase_flush_and_included_file_end_the_block(self):
+        included = os.path.join(self.tmp.name, 'segmento.sql')
+        with open(included, 'w', encoding='utf-8') as segment:
+            segment.write('-- segmento\n')
+
+        self.output.open_phase('load_transformed_data')
+        for step in ('flush', 'include', 'phase'):
+            for number in (1, 2, 3):
+                self.output.write(course(number))
+            if step == 'flush':
+                self.output.flush()
+            elif step == 'include':
+                self.output.include_file(included)
+            else:
+                self.output.open_phase('finalize_target')
+        self.output.write(Comment('FIM'))
+        self.output.finish(True)
+        self.output.close()
+
+        text = self.text()
+        self.assertEqual(text.count('COPY courses'), 3)
+        self.assertEqual(text.count(END_OF_DATA), 3)
+        self.assertIn(END_OF_DATA + '-- segmento\n', text)
+        self.assertTrue(text.endswith(END_OF_DATA))
+
+    def test_describe_has_the_load(self):
+        self.assertEqual(self.output.describe(), {'type': 'file', 'format': 'sql', 'load': 'copy'})
+
+
+class TargetLoadTest(unittest.TestCase):
+    def config(self, load, adapter='postgres'):
+        params = {'host': 'db', 'name': 'tenant', 'user': 'u', 'load': load}
+        return ConnectionConfig('TARGET', 'target', adapter, params)
+
+    def test_accepted_values(self):
+        from core.adapters.target_adapter import target_load
+
+        self.assertEqual(target_load(self.config(None), 'postgres', ('insert', 'copy')), 'insert')
+        self.assertEqual(target_load(self.config(' COPY '), 'postgres', ('insert', 'copy')), 'copy')
+        with self.assertRaises(ConnectionConfigError) as raised:
+            target_load(self.config('bulk'), 'postgres', ('insert', 'copy'))
+        self.assertIn("TARGET_LOAD='bulk'", str(raised.exception))
+        self.assertIn('insert ou copy', str(raised.exception))
+
+    def test_mongodb_refuses_copy(self):
+        from core.adapters.mongodb import MongoTargetAdapter
+
+        with self.assertRaises(ConnectionConfigError) as raised:
+            MongoTargetAdapter.connect(self.config('copy', 'mongodb'))
+        self.assertIn('insert_many', str(raised.exception))
+
+    def test_direct_output_refuses_copy(self):
+        from core.application import CapabilityError
+        from core.outputs.direct import DirectDatabaseOutput
+
+        with self.assertRaises(CapabilityError) as raised:
+            DirectDatabaseOutput(copy_adapter(), lambda: None, tempfile.gettempdir(), 'apply')
+        self.assertIn('TARGET_LOAD=copy', str(raised.exception))
 
 
 class CatalogConnection:

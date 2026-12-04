@@ -74,7 +74,7 @@ class FileOutput:
             self.file.flush()
 
     def describe(self) -> dict:
-        return {'type': 'file', 'format': self.format.name}
+        return {'type': 'file', 'format': self.format.name, 'load': getattr(self.target, 'load', 'insert')}
 
     def close(self):
         self.flush()

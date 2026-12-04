@@ -1,5 +1,22 @@
 from typing import Any, Iterator, Mapping, Protocol
 
+from core.connections import ConnectionConfigError
+
+# Load modes of TARGET_LOAD: one INSERT per row, or COPY blocks.
+INSERT_LOAD = 'insert'
+COPY_LOAD = 'copy'
+
+
+def target_load(config, adapter: str, accepted: tuple, reason: str = '') -> str:
+    """Load mode of ``TARGET_LOAD``, ``insert`` by default, refusing one the adapter does not accept."""
+
+    load = (config.get('load') or INSERT_LOAD).strip().lower()
+    if load not in accepted:
+        raise ConnectionConfigError(
+            f"{config.prefix}_LOAD={config.get('load')!r}: o adapter {adapter} aceita {' ou '.join(accepted)}{reason}."
+        )
+    return load
+
 
 class OperationRenderer(Protocol):
     """Renders the operations of one output, keeping state between them.
@@ -16,7 +33,7 @@ class OperationRenderer(Protocol):
     def close(self) -> list[str]: ...
 
 
-class _PlainRenderer:
+class PlainRenderer:
     """Renderer of an adapter without one: each operation alone, nothing held."""
 
     def __init__(self, target):
@@ -33,7 +50,7 @@ def renderer_for(target) -> OperationRenderer:
     """A new renderer for one output: the adapter's own, or one around ``render()``."""
 
     renderer = getattr(target, 'renderer', None)
-    return renderer() if callable(renderer) else _PlainRenderer(target)
+    return renderer() if callable(renderer) else PlainRenderer(target)
 
 
 class TargetAdapter(Protocol):
@@ -54,6 +71,12 @@ class TargetAdapter(Protocol):
     capabilities: Any
     """``Capabilities`` declared for the application. A session may report less."""
 
+    load_modes: tuple
+    """Load modes accepted in ``TARGET_LOAD``, such as ``('insert', 'copy')``; ``insert`` is the default."""
+
+    load: str
+    """Load mode of this connection."""
+
     required_parameters: tuple
     """Connection parameters checked before connecting, such as ``('host', 'name', 'user')``."""
 
@@ -64,6 +87,10 @@ class TargetAdapter(Protocol):
 
     def render(self, operation) -> list[str]:
         """Commands of one operation, each ending in a line break. Empty when it means nothing here."""
+        ...
+
+    def renderer(self) -> OperationRenderer:
+        """Optional: a new renderer for one output, for an adapter that groups operations."""
         ...
 
     def read(self, query) -> Iterator[Mapping[str, Any]]:
