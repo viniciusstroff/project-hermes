@@ -18,6 +18,7 @@ from core.dialects.postgres import PostgresDialect
 from core.operations import Comment, Insert, ValueSerializationError
 from core.outputs import FileOutput
 from core.sql import SqlLiteral
+from tests.catalog_fakes import CatalogConnection
 
 INTEGER = ('int4', 'N')
 BIGINT = ('int8', 'N')
@@ -147,9 +148,7 @@ class CopyValueTest(unittest.TestCase):
 
 class ColumnTypeTest(unittest.TestCase):
     def adapter(self):
-        adapter = PostgresTargetAdapter(connection=CatalogConnection(), load=COPY_LOAD)
-        adapter.close_reads()
-        return adapter
+        return copy_adapter()
 
     def test_types_come_from_the_catalog_when_reads_close(self):
         adapter = self.adapter()
@@ -168,7 +167,7 @@ class ColumnTypeTest(unittest.TestCase):
         self.assertIsNone(adapter.column_type('somente_vendas', 'id'))
 
     def test_insert_load_reads_no_types(self):
-        connection = CatalogConnection()
+        connection = CatalogConnection(COLUMNS)
         adapter = PostgresTargetAdapter(connection=connection)
         adapter.close_reads()
 
@@ -176,8 +175,17 @@ class ColumnTypeTest(unittest.TestCase):
         self.assertFalse(any('pg_attribute' in sql for sql in connection.executed))
 
 
+COLUMNS = [
+    ('public', 'courses', 'id', 'int4', 'N'),
+    ('public', 'courses', 'name', 'varchar', 'S'),
+    ('public', 'pedidos', 'total', 'int4', 'N'),
+    ('vendas', 'pedidos', 'total', 'numeric', 'N'),
+    ('vendas', 'somente_vendas', 'id', 'int4', 'N'),
+]
+
+
 def copy_adapter():
-    adapter = PostgresTargetAdapter(connection=CatalogConnection(), load=COPY_LOAD)
+    adapter = PostgresTargetAdapter(connection=CatalogConnection(COLUMNS), load=COPY_LOAD)
     adapter.close_reads()
     return adapter
 
@@ -355,56 +363,6 @@ class TargetLoadTest(unittest.TestCase):
         with self.assertRaises(CapabilityError) as raised:
             DirectDatabaseOutput(copy_adapter(), lambda: None, tempfile.gettempdir(), 'apply')
         self.assertIn('TARGET_LOAD=copy', str(raised.exception))
-
-
-class CatalogConnection:
-    """Answers the catalog queries of the target adapter."""
-
-    COLUMNS = [
-        ('public', 'courses', 'id', 'int4', 'N'),
-        ('public', 'courses', 'name', 'varchar', 'S'),
-        ('public', 'pedidos', 'total', 'int4', 'N'),
-        ('vendas', 'pedidos', 'total', 'numeric', 'N'),
-        ('vendas', 'somente_vendas', 'id', 'int4', 'N'),
-    ]
-
-    def __init__(self):
-        self.executed = []
-
-    def cursor(self, *args, **kwargs):
-        return CatalogCursor(self)
-
-    def rollback(self):
-        pass
-
-
-class CatalogCursor:
-    def __init__(self, connection):
-        self.connection = connection
-        self.rows = []
-
-    def execute(self, sql, params=None):
-        self.connection.executed.append(sql)
-        if 'pg_attribute' in sql:
-            self.rows = list(CatalogConnection.COLUMNS)
-        elif 'current_schemas' in sql:
-            self.rows = [(['public'],)]
-        elif 'pg_tables' in sql:
-            self.rows = [('public', 'courses'), ('public', 'pedidos'), ('vendas', 'pedidos')]
-        else:
-            self.rows = []
-
-    def fetchall(self):
-        return list(self.rows)
-
-    def fetchone(self):
-        return self.rows[0] if self.rows else None
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def close(self):
-        pass
 
 
 if __name__ == '__main__':
