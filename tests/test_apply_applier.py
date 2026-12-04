@@ -405,7 +405,7 @@ class CapabilitiesTest(ApplierTestCase):
 
 class NeutralApplierTest(unittest.TestCase):
     def test_applier_has_no_postgresql_rules(self):
-        for path in ('core/apply/applier.py', 'core/apply/cli.py', 'core/apply/run.py'):
+        for path in ('core/apply/applier.py', 'core/apply/cli.py', 'core/apply/run.py', 'core/apply/pieces.py'):
             source = pathlib.Path(path).read_text(encoding='utf-8')
             with self.subTest(path=path):
                 for fragment in ('psycopg2', 'RESET ALL', 'SHOW ', 'ROLLBACK TO', 'RELEASE SAVEPOINT', 'setval',

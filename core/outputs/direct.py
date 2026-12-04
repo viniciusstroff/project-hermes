@@ -24,6 +24,7 @@ from core.apply.execution import (
     FAILED,
     POLICIES,
     CommandItem,
+    CountedLines,
     describe_unexpected,
     resolve_mode,
     rollback_quietly,
@@ -215,7 +216,7 @@ class DirectDatabaseOutput:
         self._log(summarize_file(self.report.file_counters(self._file)))
 
     def _run_lines(self, lines):
-        counted = _CountedLines(lines)
+        counted = CountedLines(lines)
 
         def run():
             commands = self._session.commands(counted, self._dry_run, first_line=self._line, source=self._file)
@@ -261,19 +262,6 @@ def _lines(text: str) -> list:
     """
 
     return list(io.StringIO(text, newline=''))
-
-
-class _CountedLines:
-    """Iterates over lines and counts them, so the next text continues the numbering."""
-
-    def __init__(self, lines):
-        self._lines = lines
-        self.count = 0
-
-    def __iter__(self):
-        for line in self._lines:
-            self.count += 1
-            yield line
 
 
 def find_direct_output(output):

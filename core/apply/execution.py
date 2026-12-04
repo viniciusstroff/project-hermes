@@ -245,6 +245,19 @@ def run_command(policy, report, item: CommandItem):
     policy.execute(item)
 
 
+class CountedLines:
+    """Iterates over lines and counts them, so the next text continues the numbering."""
+
+    def __init__(self, lines):
+        self._lines = lines
+        self.count = 0
+
+    def __iter__(self):
+        for line in self._lines:
+            self.count += 1
+            yield line
+
+
 def summarize_file(counters: dict) -> str:
     """Progress line with the counters of one artifact or phase."""
 

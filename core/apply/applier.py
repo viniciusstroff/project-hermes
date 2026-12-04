@@ -7,6 +7,8 @@ does not execute and runs the others. Modes and error policies come from
 ``core.apply.execution``, shared with the direct database output.
 """
 
+import os
+from dataclasses import dataclass
 from typing import Callable
 
 from core.adapters.registry import resolve_adapter
@@ -19,12 +21,14 @@ from core.apply.execution import (
     FAILED,
     POLICIES,
     CommandItem,
+    CountedLines,
     describe_unexpected,
     resolve_mode,
     rollback_quietly,
     run_command,
     summarize_file,
 )
+from core.apply.pieces import read_range
 from core.apply.report import ApplicationReport
 from core.apply.run import GeneratedRun, IncompleteRunError
 
@@ -132,15 +136,30 @@ class ArtifactApplier:
         for artifact in self.run.artifacts:
             self._log(f'Aplicando {artifact.name}')
             report.start_file(artifact.name)
-            # newline='': a \r\n inside a literal must reach the target as it is.
-            with open(artifact.path, encoding='utf-8', newline='') as lines:
-                for number, command in enumerate(session.commands(lines, dry_run, source=artifact.name), 1):
-                    run_command(policy, report, CommandItem(artifact.name, number, command))
-                    if number % self.progress_every == 0:
-                        self._log(f'  {artifact.name}: {number} comandos lidos')
+            reading = Reading()
+            self._apply_piece(session, policy, report, artifact, 0, os.path.getsize(artifact.path), reading, dry_run)
             policy.flush()
             session.end_artifact()
             report.end_file(artifact.name)
             self._log(summarize_file(report.file_counters(artifact.name)))
 
+    def _apply_piece(self, session, policy, report, artifact, start: int, end: int, reading: 'Reading', dry_run: bool):
+        """Run the commands of the bytes ``[start, end)`` of an artifact, numbered from ``reading``."""
 
+        # Read without newline translation: a \r\n inside a literal must reach the target as it is.
+        with read_range(artifact.path, start, end) as text:
+            lines = CountedLines(text)
+            for command in session.commands(lines, dry_run, first_line=reading.line, source=artifact.name):
+                reading.command += 1
+                run_command(policy, report, CommandItem(artifact.name, reading.command, command))
+                if reading.command % self.progress_every == 0:
+                    self._log(f'  {artifact.name}: {reading.command} comandos lidos')
+        reading.line += lines.count
+
+
+@dataclass
+class Reading:
+    """Where the reading of an artifact is: the last command number and the next line."""
+
+    command: int = 0
+    line: int = 1
