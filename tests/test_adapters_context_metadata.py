@@ -242,6 +242,8 @@ class AdapterContextMetadataTest(unittest.TestCase):
         self.assertEqual(enable[1], 'ALTER TABLE vendas."Pedidos" ENABLE TRIGGER ALL;\n')
         self.assertEqual(len(conn.cursor_calls), 1)
         self.assertIn('pg_catalog.pg_tables', conn.cursor_calls[0][2].executed_sql)
+        # The control place of the applications by pieces is not data of the client.
+        self.assertIn("'hermes'", conn.cursor_calls[0][2].executed_sql)
         self.assertTrue(conn.cursor_calls[0][2].closed)
 
     def test_reference_pairs_from_table_declaration(self):
