@@ -312,7 +312,9 @@ class CopyLoadResumeTest(CheckpointTestCase):
                                         resume=ResumeSettings(failed.timestamp), workers=workers)
 
                 self.assertEqual(self.manifest(resumed)['status'], 'success')
-                self.assertNotIn('students', Escola.RAN)
+                if workers == 1:
+                    # With more workers, students may still run when teachers fails, and run again on resume.
+                    self.assertNotIn('students', Escola.RAN)
                 self.assertEqual(self.phases(resumed), clean)
 
     def test_resume_with_another_load_is_refused(self):
