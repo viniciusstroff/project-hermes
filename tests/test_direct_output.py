@@ -484,6 +484,16 @@ class SessionLinesTest(unittest.TestCase):
         with self.assertRaises(ArtifactReadError):
             list(session.commands(text, dry_run=False, source=LOAD))
 
+    def test_reset_in_a_later_call_returns_to_the_server_value(self):
+        session = self.begun()
+
+        list(session.commands(['SET standard_conforming_strings = off;\n'], dry_run=False))
+        commands = list(session.commands(
+            ['RESET standard_conforming_strings;\n', "INSERT INTO notes VALUES ('c\\');\n"], dry_run=False,
+        ))
+
+        self.assertEqual(commands[-1].text, "INSERT INTO notes VALUES ('c\\')")
+
     def test_waits_between_commands_turns_off_the_idle_limit(self):
         waiting = FakeConnection()
         session = self.begun(waiting, waits=True)

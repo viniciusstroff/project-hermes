@@ -78,6 +78,7 @@ class PostgresSession:
             source=source or '<sql>',
             standard_conforming_strings=self._standard_conforming_strings,
             first_line=first_line,
+            reset_standard_conforming_strings=self._server_standard_conforming_strings,
         )
         for statement in statements:
             # A later call reads with the setting this text left, as one file would.

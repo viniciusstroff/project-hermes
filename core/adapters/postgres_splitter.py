@@ -107,17 +107,25 @@ def split_sql(
     source: str = '<sql>',
     standard_conforming_strings: bool = True,
     first_line: int = 1,
+    reset_standard_conforming_strings: bool = None,
 ) -> Iterator[Statement]:
     """Yield the statements found in ``lines``.
 
     ``lines`` must keep their line endings, as file iteration does.
-    ``standard_conforming_strings`` is the server setting at the start of the
+    ``standard_conforming_strings`` is the setting at the start of the
     input. ``SET standard_conforming_strings`` statements found in the input
     update it, because with the setting off a backslash escapes the quote in
     a plain ``'...'`` string. ``first_line`` numbers the first line.
+
+    ``reset_standard_conforming_strings`` is the value a ``RESET`` gives: the
+    value of the server. It defaults to the value at the start of the input,
+    which is right only when the input starts where the session started. A
+    caller that reads an artifact in parts passes the value of the server.
     """
 
-    splitter = _StatementSplitter(source, standard_conforming_strings)
+    if reset_standard_conforming_strings is None:
+        reset_standard_conforming_strings = standard_conforming_strings
+    splitter = _StatementSplitter(source, standard_conforming_strings, reset_standard_conforming_strings)
     for lineno, line in enumerate(lines, first_line):
         yield from splitter.feed(line, lineno)
     yield from splitter.finish()
@@ -333,9 +341,10 @@ class _StatementSplitter:
     ``resume``, ``emit``, ``start_statement`` and ``end_statement``.
     """
 
-    def __init__(self, source: str, standard_conforming_strings: bool):
+    def __init__(self, source: str, standard_conforming_strings: bool, reset_standard_conforming_strings: bool):
         self.standard_conforming_strings = standard_conforming_strings
-        self._initial_standard_conforming_strings = standard_conforming_strings
+        # What a RESET gives: the value of the server, not the value at the start of the input.
+        self._reset_standard_conforming_strings = reset_standard_conforming_strings
         self._source = source
         self._state = _GAP
         self._statement = _StatementBuffer()
@@ -378,7 +387,7 @@ class _StatementSplitter:
             self.standard_conforming_strings = standard_conforming_strings_after(
                 text,
                 self.standard_conforming_strings,
-                self._initial_standard_conforming_strings,
+                self._reset_standard_conforming_strings,
             )
             self.emit(Statement(SQL, text, self._statement.start_line))
 
