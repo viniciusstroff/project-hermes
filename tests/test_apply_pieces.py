@@ -1,8 +1,7 @@
+import json
 import os
 import tempfile
 import unittest
-
-import json
 
 from core.application import ArtifactReadError
 from core.adapters.postgres_session import PostgresSession
