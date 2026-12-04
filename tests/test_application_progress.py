@@ -107,7 +107,7 @@ class PostgresProgressTest(unittest.TestCase):
 
         self.assertEqual(state, {
             'standard_conforming_strings': False,
-            'settings': [['search_path', '""'], ['standard_conforming_strings', 'off']],
+            'settings': [['search_path', ''], ['standard_conforming_strings', 'off']],
         })
 
         connection = FakeConnection(server=server)
@@ -115,7 +115,7 @@ class PostgresProgressTest(unittest.TestCase):
         second.begin()
         second.restore(state)
 
-        self.assertEqual(connection.settings, {'search_path': '""', 'standard_conforming_strings': 'off'})
+        self.assertEqual(connection.settings, {'search_path': '', 'standard_conforming_strings': 'off'})
         restored = [params for sql, params in zip(connection.log, connection.params) if 'set_config' in sql]
         self.assertEqual(restored, [('search_path', ''), ('standard_conforming_strings', 'off')])
         text = ["INSERT INTO notes VALUES ('it\\'s');\n"]

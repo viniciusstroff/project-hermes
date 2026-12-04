@@ -136,7 +136,7 @@ class PieceCommitTest(PieceTestCase):
         _, connection = self.apply()
         rows = {(row['artefato'], row['trecho']): row for row in connection.piece_rows()}
 
-        self.assertEqual(rows[(COPY, 1)]['estado']['settings'], [['search_path', '""']])
+        self.assertEqual(rows[(COPY, 1)]['estado']['settings'], [['search_path', '']])
         # The last piece of an artifact records the state after RESET ALL.
         self.assertEqual(rows[(COPY, 2)]['estado']['settings'], [])
 

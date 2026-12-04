@@ -176,4 +176,4 @@ O script apaga o schema `hermes` da V2, gera a AcmeEdu e aplica com o commit `si
 - um comando que falha por uma restrição `CHECK ... NOT VALID` em `enrollments` dá resultado `partial`, código 3, o aviso de restrições suspensas e o comando de retomada. Sem a restrição, a retomada volta à foto da referência;
 - uma aplicação terminada não é retomada.
 
-A pasta criada sai quando tudo passa; com `--manter`, fica. Na última rodada, as 18 verificações passaram. O tempo das duas aplicações variou de uma rodada para outra mais do que de um modo para o outro (entre 2,4 s e 11,9 s): na AcmeEdu ele mostra a carga da máquina, não o custo dos trechos.
+A pasta criada sai quando tudo passa; com `--manter`, fica. Nas três últimas rodadas, as 18 verificações passaram. O tempo de cada aplicação, medido de fora com o arranque do Python, foi de 2,4 s, 11,9 s e 11,6 s com `single` e de 4,6 s, 10,9 s e 19,6 s com `--commit task`. A variação entre rodadas é maior que a diferença entre os modos, então a AcmeEdu não mede o custo dos trechos: a leitura a mais para o sha256 e um `COMMIT` com `fsync` por trecho precisam ser medidos num cliente grande.

@@ -231,9 +231,8 @@ class PostgresSession:
 
     def restore(self, state: dict):
         for name, setting in state.get('settings', ()):
-            # pg_settings shows an empty search_path as "", which set_config would read as a schema named "".
-            value = '' if name == 'search_path' and setting == '""' else setting
-            self._cursor.execute(_RESTORE_SETTING, (name, value))
+            # pg_settings has each value as set_config takes it back, the empty search_path of pg_dump included.
+            self._cursor.execute(_RESTORE_SETTING, (name, setting))
         self._standard_conforming_strings = state.get(
             'standard_conforming_strings', self._server_standard_conforming_strings,
         )

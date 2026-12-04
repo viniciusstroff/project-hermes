@@ -295,7 +295,7 @@ class FakeConnection:
             return [(name, value) for name, value in sorted(self.settings.items()) if name != 'client_encoding']
         if sql.startswith('SELECT pg_catalog.set_config(%s'):
             name, value = params
-            self.settings[name] = '""' if name == 'search_path' and value == '' else value
+            self.settings[name] = value
             return [(value,)]
 
         self._track_setting(sql)
@@ -321,8 +321,7 @@ class FakeConnection:
             return
         match = _SET_CONFIG_CALL.search(sql)
         if match:
-            name, value = match.group(1).lower(), match.group(2)
-            self.settings[name] = '""' if name == 'search_path' and value == '' else value
+            self.settings[match.group(1).lower()] = match.group(2)
 
     # Control place ------------------------------------------------------------
 
