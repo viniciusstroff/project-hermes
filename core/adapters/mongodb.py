@@ -57,7 +57,7 @@ PIECES_COLLECTION = 'hermes_aplicacao_trechos'
 DISCARDED_COLLECTION = 'hermes_aplicacoes_descartadas'
 _PIECE_FIELDS = (
     'aplicacao', 'impressao', 'artefato', 'trecho', 'tarefa', 'inicio', 'fim', 'ultimo', 'estado', 'posicao',
-    'contadores',
+    'contadores', 'erros',
 )
 # Operations a .jsonl line may carry. Native operations use the same shapes.
 OPERATIONS = ('insert', 'delete_many', 'update_many', 'command')
@@ -504,7 +504,7 @@ class MongoSession:
     def read_progress(self) -> TargetProgress:
         # A find on a collection that does not exist returns nothing and creates nothing.
         pieces = [
-            ProgressRecord(*(document.get(name) for name in _PIECE_FIELDS))
+            ProgressRecord(*(document.get(name, [] if name == 'erros' else None) for name in _PIECE_FIELDS))
             for document in self.database[PIECES_COLLECTION].find({}, session=self._session)
         ]
         pieces.sort(key=lambda piece: (piece.application, piece.file, piece.piece))
@@ -517,7 +517,7 @@ class MongoSession:
     def record_progress(self, record: ProgressRecord):
         values = (
             record.application, record.fingerprint, record.file, record.piece, record.task, record.start,
-            record.end, record.last, record.state, record.position, record.counters,
+            record.end, record.last, record.state, record.position, record.counters, list(record.errors),
         )
         document = dict(zip(_PIECE_FIELDS, values))
         document['confirmado_em'] = datetime.datetime.now(datetime.timezone.utc)

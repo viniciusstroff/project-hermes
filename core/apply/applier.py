@@ -387,25 +387,26 @@ class ArtifactApplier:
                 # Applied to the end by earlier attempts of a resume.
                 report.restore_file(artifact.name, point.counters[artifact.name])
                 continue
-            position = point.positions.get(artifact.name)
-            reading = Reading(position['command'], position['line']) if position else Reading()
-            resumed = f', a partir de {pieces[0].label()}' if position else ''
-            self._log(f'Aplicando {artifact.name}{resumed}')
+            resumed = artifact.name in point.counters
+            reading = Reading(point.commands.get(artifact.name, 0), pieces[0].first_line)
+            self._log(f'Aplicando {artifact.name}' + (f', a partir de {pieces[0].label()}' if resumed else ''))
             report.start_file(artifact.name, point.counters.get(artifact.name))
             for piece in pieces:
+                before = Reading(reading.command, reading.line), report.file_counters(artifact.name)
                 self._apply_piece(session, policy, report, artifact, piece.start, piece.end, reading, dry_run)
                 policy.flush()
                 if piece.last_in_file:
                     session.end_artifact()
                     report.end_file(artifact.name)
                 transactions.after_piece(
-                    piece, lambda piece, last: self._record(session, report, piece, reading, last),
+                    piece, lambda piece, last, before=before: self._record(session, report, piece, reading, before, last),
                 )
             self._log(summarize_file(report.file_counters(artifact.name)))
 
-    def _record(self, session, report: ApplicationReport, piece, reading: 'Reading', last: bool) -> ProgressRecord:
-        """Progress record of a piece whose commands all ran, in the transaction of the piece."""
+    def _record(self, session, report: ApplicationReport, piece, reading: 'Reading', before, last: bool) -> ProgressRecord:
+        """Progress record of a piece whose commands all ran in the main session, in the transaction of the piece."""
 
+        start, counters = before
         return ProgressRecord(
             application=report.application,
             fingerprint=self.fingerprint,
@@ -416,8 +417,12 @@ class ArtifactApplier:
             end=piece.end,
             last=last,
             state=session.resume_state(),
-            position={'command': reading.command, 'line': reading.line, 'errors_offset': report.errors_offset()},
-            counters=report.file_counters(piece.file),
+            position={
+                'commands': reading.command - start.command,
+                'lines': reading.line - start.line,
+                'errors_offset': report.errors_offset(),
+            },
+            counters=piece_counters(report.file_counters(piece.file), counters),
         )
 
     def _apply_piece(self, session, policy, report, artifact, start: int, end: int, reading: 'Reading', dry_run: bool):
@@ -440,6 +445,22 @@ class Reading:
 
     command: int = 0
     line: int = 1
+
+
+def piece_counters(after: dict, before: dict) -> dict:
+    """Counters of one piece: what a file counted at its end minus what it had counted at its start."""
+
+    skipped = {
+        reason: after['skipped'].get(reason, 0) - before['skipped'].get(reason, 0)
+        for reason in after['skipped']
+        if after['skipped'].get(reason, 0) - before['skipped'].get(reason, 0)
+    }
+    return {
+        'executed': after['executed'] - before['executed'],
+        'errors': after['errors'] - before['errors'],
+        'skipped': skipped,
+        'duration_seconds': round((after['duration_seconds'] or 0) - (before['duration_seconds'] or 0), 3),
+    }
 
 
 @dataclass

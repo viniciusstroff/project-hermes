@@ -283,15 +283,15 @@ class ResumePoint:
     """What a resume takes from the pieces the target holds.
 
     ``confirmed`` names the pieces already on the target as ``(file,
-    index)``. ``counters`` has the counters of each file up to its last
-    confirmed piece and ``positions`` the numbering where the next piece of
-    each file starts. ``state`` and ``errors_offset`` come from the last
-    confirmed piece.
+    index)``. ``counters`` adds the counters of the confirmed pieces of each
+    file and ``commands`` their commands, where the numbering of the next
+    piece of the file goes on. ``state`` and ``errors_offset`` come from the
+    last confirmed piece.
     """
 
     confirmed: set = field(default_factory=set)
     counters: dict = field(default_factory=dict)
-    positions: dict = field(default_factory=dict)
+    commands: dict = field(default_factory=dict)
     state: dict = None
     errors_offset: int = None
     last: ProgressRecord = None
@@ -313,13 +313,28 @@ def resume_point(plan, records: list, application: str) -> ResumePoint:
     point = ResumePoint()
     for record in records:
         point.confirmed.add((record.file, record.piece))
-        point.counters[record.file] = dict(record.counters)
-        point.positions[record.file] = dict(record.position)
+        point.counters[record.file] = add_counters(point.counters.get(record.file), record.counters)
+        point.commands[record.file] = point.commands.get(record.file, 0) + record.position.get('commands', 0)
     if records:
         point.last = records[-1]
         point.state = records[-1].state
         point.errors_offset = records[-1].position.get('errors_offset')
     return point
+
+
+def add_counters(total: dict, piece: dict) -> dict:
+    """Counters of a file after one more piece."""
+
+    total = total or {'executed': 0, 'errors': 0, 'skipped': {}, 'duration_seconds': 0.0}
+    skipped = dict(total['skipped'])
+    for reason, count in (piece.get('skipped') or {}).items():
+        skipped[reason] = skipped.get(reason, 0) + count
+    return {
+        'executed': total['executed'] + piece.get('executed', 0),
+        'errors': total['errors'] + piece.get('errors', 0),
+        'skipped': skipped,
+        'duration_seconds': round((total['duration_seconds'] or 0) + (piece.get('duration_seconds') or 0), 3),
+    }
 
 
 # ---------------------------------------------------------------------------

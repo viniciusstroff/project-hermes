@@ -127,10 +127,12 @@ class FakeServer:
     from the start when ``control`` is true, as if a DBA created it.
     """
 
-    def __init__(self, control=False):
+    def __init__(self, control=False, legacy_pieces=False):
         self.committed = []
         self.schema = control
         self.tables = {'pieces': control, 'discarded': control}
+        # A control table of an earlier version, without the column erros.
+        self.errors_column = not legacy_pieces
         # Rows of hermes.aplicacao_trechos as tuples, in insert order, and of hermes.aplicacoes_descartadas.
         self.pieces = []
         self.discarded = {}
@@ -279,6 +281,11 @@ class FakeConnection:
     def _run(self, sql, params):
         if 'to_regnamespace' in sql:
             return [(self._exists('schema'), self._exists('pieces'), self._exists('discarded'))]
+        if "attname = 'erros'" in sql:
+            return [(self.server.errors_column,)]
+        if sql.startswith('ALTER TABLE hermes.aplicacao_trechos ADD COLUMN'):
+            self.pending_control.append(('errors_column',))
+            return None
         if sql.startswith('CREATE SCHEMA') and 'hermes' in sql:
             self.pending_control.append(('schema',))
             return None
@@ -338,7 +345,10 @@ class FakeConnection:
 
     def _insert_piece(self, params):
         self._require('pieces')
-        row = tuple(json.loads(value) if index in (1, 8, 9, 10) else value for index, value in enumerate(params))
+        if not self.server.errors_column:
+            self.aborted = True
+            raise FakeDatabaseError('column "erros" of relation "aplicacao_trechos" does not exist', '42703')
+        row = tuple(json.loads(value) if index in (1, 8, 9, 10, 11) else value for index, value in enumerate(params))
         key = (row[0], row[2], row[3])
         existing = [*self.server.pieces, *(change[1] for change in self.pending_control if change[0] == 'piece')]
         if any((other[0], other[2], other[3]) == key for other in existing):
@@ -378,6 +388,8 @@ class FakeConnection:
             self.server.pieces.append(change[1])
         elif change[0] == 'discard':
             self.server.discarded[change[1]] = change[2]
+        elif change[0] == 'errors_column':
+            self.server.errors_column = True
 
     # Transactions ---------------------------------------------------------------
 
@@ -401,7 +413,7 @@ class FakeConnection:
 
 PIECE_COLUMNS = (
     'aplicacao', 'impressao', 'artefato', 'trecho', 'tarefa', 'inicio', 'fim', 'ultimo', 'estado', 'posicao',
-    'contadores',
+    'contadores', 'erros',
 )
 
 
