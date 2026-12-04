@@ -166,14 +166,52 @@ class ApplicationReport:
 
         self._files[name].errors += 1
         self.error_count += 1
+        self._write_error(f'{name}, comando {number}', command.line, code, str(exc).strip(), _preview(command.text))
 
+    def merge_piece(self, name: str, counters: dict, errors: list, command_offset: int):
+        """Add the results of a piece run by a worker, its commands numbered after ``command_offset``.
+
+        Called in file order, so the counters and the errors file end as in
+        an application in sequence.
+        """
+
+        self._add_counters(name, counters)
+        for entry in errors:
+            self._write_error(
+                f"{name}, comando {command_offset + entry['number']}", entry['line'], entry['code'],
+                entry['message'], entry['command'],
+            )
+
+    def write_errors(self, name: str, errors: list, command_offset: int):
+        """Write again the errors of a merged piece, on resume, without counting them again."""
+
+        for entry in errors:
+            self._write_error(
+                f"{name}, comando {command_offset + entry['number']}", entry['line'], entry['code'],
+                entry['message'], entry['command'],
+            )
+
+    def add_failed_piece(self, name: str, piece_label: str, counters: dict, errors: list):
+        """Add the results of a piece a worker could not commit, numbered within the piece."""
+
+        self._add_counters(name, counters)
+        for entry in errors:
+            self._write_error(
+                f"{piece_label}, comando {entry['number']} do trecho", entry['line'], entry['code'],
+                entry['message'], entry['command'],
+            )
+
+    def _add_counters(self, name: str, counters: dict):
+        file = self._files[name]
+        file.executed += counters.get('executed', 0)
+        file.errors += counters.get('errors', 0)
+        self.error_count += counters.get('errors', 0)
+        for reason, count in (counters.get('skipped') or {}).items():
+            file.skipped[reason] = file.skipped.get(reason, 0) + count
+
+    def _write_error(self, where: str, line: int, code, message: str, command_text: str):
         code_text = f'código {code}' if code else 'sem código'
-        self._errors_file.write(
-            f'== {name}, comando {number}, linha {command.line}, {code_text}\n'
-            f'{str(exc).strip()}\n'
-            f'-- comando:\n'
-            f'{_preview(command.text)}\n\n'
-        )
+        self._errors_file.write(f'== {where}, linha {line}, {code_text}\n{message}\n-- comando:\n{command_text}\n\n')
         self._errors_file.flush()
 
     def finish(self, result: str, failure: str = None):

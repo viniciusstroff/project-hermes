@@ -6,7 +6,17 @@ import unittest
 from core.application import ArtifactReadError
 from core.adapters.postgres_session import PostgresSession
 from core.apply.execution import PHASE, SINGLE, TASK, CountedLines
-from core.apply.pieces import ARTIFACT, BETWEEN, TASK_PIECE, plan_pieces, read_range
+from core.apply.pieces import (
+    ARTIFACT,
+    BETWEEN,
+    TASK_PIECE,
+    Group,
+    plan_pieces,
+    plan_steps,
+    read_range,
+    scan_artifact,
+    unknown_writes,
+)
 from core.apply.run import GeneratedRun
 from tests.apply_fakes import COPY, FINALIZE, LOAD, PREPARE, SETUP, FakeConnection, make_task_run
 
@@ -254,6 +264,100 @@ class PlanTest(unittest.TestCase):
         plan = self.fallback(lambda run_dir: self.edit_checkpoint(run_dir, edit))
 
         self.assertIn('meio de uma linha', dict(plan.notes)[LOAD])
+
+
+class FirstLineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_first_line_of_each_piece_matches_the_whole_file(self):
+        layout = {
+            LOAD: [
+                (None, '-- a\r\n-- b\r'),
+                ('courses', "INSERT INTO b VALUES (1, 'x\r\ny');\n\n"),
+                (None, '\r'),
+                ('students', 'INSERT INTO c VALUES (1);\r\n'),
+                ('teachers', 'INSERT INTO d VALUES (1);'),
+            ],
+        }
+        run = GeneratedRun.load(make_task_run(self.tmp.name, layout))
+        plan = plan_pieces(run, TASK)
+        artifact = run.artifacts[0]
+
+        line = 1
+        for piece in plan.of(LOAD):
+            with self.subTest(piece=piece.label()):
+                self.assertEqual(piece.first_line, line)
+            with read_range(artifact.path, piece.start, piece.end) as text:
+                line += sum(1 for _ in text)
+
+    def test_boundaries_across_chunks(self):
+        path = os.path.join(self.tmp.name, 'grande.sql')
+        # Read 3 bytes at a time: the \r\n at bytes 2 and 3 falls between two reads.
+        data = b'ab\r\nc\nd\re\n'
+        with open(path, 'wb') as artifact:
+            artifact.write(data)
+
+        import core.apply.pieces as pieces
+        chunk, pieces._CHUNK = pieces._CHUNK, 3
+        try:
+            digest, lines = scan_artifact(path, [4, 6, 8, len(data)])
+        finally:
+            pieces._CHUNK = chunk
+
+        self.assertEqual(digest['size'], len(data))
+        self.assertEqual(lines, {0: 1, 4: 2, 6: 3, 8: 4, 10: 5})
+
+
+class StepsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def steps(self, layout, workers=4):
+        run = GeneratedRun.load(make_task_run(self.tmp.name, layout))
+        plan = plan_pieces(run, TASK)
+        return plan, plan_steps(plan, workers)
+
+    def names(self, step):
+        if isinstance(step, Group):
+            return [piece.task or piece.kind for piece in step.pieces]
+        return step.task or step.kind
+
+    def test_groups_and_waits(self):
+        layout = {
+            PREPARE: [(None, 'TRUNCATE a;\n')],
+            LOAD: [
+                (None, '-- inicio\n'),
+                ('courses', 'INSERT INTO courses VALUES (1);\n', ['courses']),
+                ('students', 'INSERT INTO people VALUES (1);\n', ['people', 'phones', 'students']),
+                ('teachers', 'INSERT INTO people VALUES (2);\n', ['people', 'phones', 'teachers']),
+                ('enrollments', 'INSERT INTO enrollments VALUES (1);\n', ['enrollments']),
+                ('nativa', 'SET x = 1;\n', 'native'),
+                ('depois', 'INSERT INTO e VALUES (1);\n'),
+                ('outra', 'INSERT INTO f VALUES (1);\n'),
+            ],
+        }
+
+        _, steps = self.steps(layout)
+
+        self.assertEqual([self.names(step) for step in steps], [
+            'artifact', 'between', ['courses', 'students', 'teachers', 'enrollments'], 'nativa', ['depois', 'outra'],
+        ])
+        self.assertEqual(steps[2].waits, ((), (), (1,), ()))
+        self.assertEqual(steps[4].waits, ((), ()))
+
+    def test_one_worker_runs_every_piece_alone(self):
+        plan, steps = self.steps({LOAD: [('a', 'SELECT 1;\n'), ('b', 'SELECT 2;\n')]}, workers=1)
+
+        self.assertEqual(list(steps), list(plan.pieces))
+
+    def test_unknown_writes_run_alone(self):
+        plan, steps = self.steps({LOAD: [('a', 'SELECT 1;\n', None), ('b', 'SELECT 2;\n'), ('c', 'SELECT 3;\n')]})
+
+        self.assertEqual([self.names(step) for step in steps], ['a', ['b', 'c']])
+        self.assertEqual([piece.task for piece in unknown_writes(plan)], ['a'])
 
 
 def begun_session():

@@ -43,6 +43,19 @@ class PostgresProgressTest(unittest.TestCase):
 
         self.assertFalse(any(sql.startswith('CREATE') for sql in connection.log))
 
+    def test_prepare_adds_the_errors_column_to_an_earlier_table(self):
+        server = FakeServer(control=True, legacy_pieces=True)
+        connection = FakeConnection(server=server)
+        target = PostgresSession(connection)
+
+        target.prepare_progress()
+        target.begin()
+        target.record_progress(record(errors=[{'line': 3}]))
+        target.commit()
+
+        self.assertTrue(any(sql.startswith('ALTER TABLE hermes.aplicacao_trechos ADD COLUMN') for sql in connection.log))
+        self.assertEqual(connection.piece_rows()[0]['erros'], [{'line': 3}])
+
     def test_read_without_control_place_creates_nothing(self):
         connection = FakeConnection()
         target = PostgresSession(connection)

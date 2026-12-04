@@ -283,43 +283,101 @@ class ResumePoint:
     """What a resume takes from the pieces the target holds.
 
     ``confirmed`` names the pieces already on the target as ``(file,
-    index)``. ``counters`` has the counters of each file up to its last
-    confirmed piece and ``positions`` the numbering where the next piece of
-    each file starts. ``state`` and ``errors_offset`` come from the last
-    confirmed piece.
+    index)``. The pieces before the first missing one form the prefix:
+    ``counters`` adds their counters per file and ``commands`` their
+    commands, where the numbering of the next piece of the file goes on.
+    ``state`` comes from the last of them. ``errors_offset`` is the size of
+    the errors file after the last prefix piece run by the main session,
+    and ``remerge`` lists the parallel prefix pieces after it, with the
+    command number their errors start from: their errors are written again.
+    ``group_done`` maps the pieces committed after the first missing one,
+    all in its group, to their records: they are merged without running.
     """
 
     confirmed: set = field(default_factory=set)
     counters: dict = field(default_factory=dict)
-    positions: dict = field(default_factory=dict)
+    commands: dict = field(default_factory=dict)
     state: dict = None
     errors_offset: int = None
+    remerge: list = field(default_factory=list)
+    group_done: dict = field(default_factory=dict)
     last: ProgressRecord = None
 
 
-def resume_point(plan, records: list, application: str) -> ResumePoint:
-    """Check that the records are a prefix of the plan and turn them into a resume point."""
+def resume_point(plan, records: list, application: str, steps: list = ()) -> ResumePoint:
+    """Check the records against the plan and turn them into a resume point.
 
-    expected = list(plan.pieces[:len(records)])
-    for record, piece in zip(records, expected):
-        if (record.file, record.piece, record.start, record.end) != (piece.file, piece.index, piece.start, piece.end):
+    The records must be a prefix of the plan plus, after the first missing
+    piece, only pieces of its group (``steps`` gives the groups).
+    """
+
+    order = {(piece.file, piece.index): position for position, piece in enumerate(plan.pieces)}
+    for record in records:
+        position = order.get((record.file, record.piece))
+        piece = plan.pieces[position] if position is not None else None
+        if piece is None or (record.start, record.end) != (piece.start, piece.end):
+            where = piece.label() if piece is not None else 'nenhum trecho'
             raise ProgressConflictError(
                 f'Os trechos da aplicação {application} no destino não seguem o plano: o destino tem '
-                f'{record.file}, trecho {record.piece}, onde o plano tem {piece.label()}.'
+                f'{record.file}, trecho {record.piece}, onde o plano tem {where}.'
             )
-    if len(records) > len(plan.pieces):
-        raise ProgressConflictError(f'O destino tem mais trechos da aplicação {application} do que o plano.')
+    records = sorted(records, key=lambda record: order[(record.file, record.piece)])
+    confirmed = {(record.file, record.piece) for record in records}
+    missing = next((position for position, piece in enumerate(plan.pieces)
+                    if (piece.file, piece.index) not in confirmed), len(plan.pieces))
+    group = _group_of(steps, plan.pieces[missing]) if missing < len(plan.pieces) else None
+    allowed = {(piece.file, piece.index) for piece in group.pieces} if group is not None else set()
 
-    point = ResumePoint()
+    point = ResumePoint(confirmed=confirmed)
+    prefix = []
     for record in records:
-        point.confirmed.add((record.file, record.piece))
-        point.counters[record.file] = dict(record.counters)
-        point.positions[record.file] = dict(record.position)
-    if records:
-        point.last = records[-1]
-        point.state = records[-1].state
-        point.errors_offset = records[-1].position.get('errors_offset')
+        key = (record.file, record.piece)
+        if order[key] < missing:
+            prefix.append(record)
+        elif key in allowed:
+            point.group_done[key] = record
+        else:
+            raise ProgressConflictError(
+                f'Os trechos da aplicação {application} no destino não seguem o plano: o destino tem '
+                f'{record.file}, trecho {record.piece}, depois de {plan.pieces[missing].label()}, que falta.'
+            )
+
+    for record in prefix:
+        offset = point.commands.get(record.file, 0)
+        if record.position.get('errors_offset') is not None:
+            point.errors_offset = record.position['errors_offset']
+            point.remerge = []
+        elif record.errors:
+            point.remerge.append((record, offset))
+        point.counters[record.file] = add_counters(point.counters.get(record.file), record.counters)
+        point.commands[record.file] = offset + record.position.get('commands', 0)
+    if prefix:
+        point.last = prefix[-1]
+        point.state = prefix[-1].state
     return point
+
+
+def _group_of(steps, piece):
+    for step in steps:
+        pieces = getattr(step, 'pieces', None)
+        if pieces and any((other.file, other.index) == (piece.file, piece.index) for other in pieces):
+            return step
+    return None
+
+
+def add_counters(total: dict, piece: dict) -> dict:
+    """Counters of a file after one more piece."""
+
+    total = total or {'executed': 0, 'errors': 0, 'skipped': {}, 'duration_seconds': 0.0}
+    skipped = dict(total['skipped'])
+    for reason, count in (piece.get('skipped') or {}).items():
+        skipped[reason] = skipped.get(reason, 0) + count
+    return {
+        'executed': total['executed'] + piece.get('executed', 0),
+        'errors': total['errors'] + piece.get('errors', 0),
+        'skipped': skipped,
+        'duration_seconds': round((total['duration_seconds'] or 0) + (piece.get('duration_seconds') or 0), 3),
+    }
 
 
 # ---------------------------------------------------------------------------

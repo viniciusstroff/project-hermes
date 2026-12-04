@@ -126,10 +126,13 @@ class PieceCommitTest(PieceTestCase):
         _, connection = self.apply()
         rows = {(row['artefato'], row['trecho']): row for row in connection.piece_rows()}
 
+        # The numbers of the piece alone: two commands on two lines.
         students = rows[(LOAD, 4)]
-        self.assertEqual(students['posicao']['command'], 4)
-        self.assertEqual(students['posicao']['line'], 7)
-        self.assertEqual(students['contadores']['executed'], 4)
+        self.assertEqual(students['posicao']['commands'], 2)
+        self.assertEqual(students['posicao']['lines'], 2)
+        self.assertEqual(students['contadores']['executed'], 2)
+        self.assertEqual(students['erros'], [])
+        self.assertEqual(sum(row['contadores']['executed'] for row in rows.values() if row['artefato'] == LOAD), 5)
         self.assertEqual(students['inicio'], len('-- CURSOS\n'.encode()) + len(LAYOUT[LOAD][1][1]) + len('-- ALUNOS\n'))
 
     def test_session_state_in_the_middle_and_at_the_end_of_an_artifact(self):

@@ -22,7 +22,10 @@ O script:
 5. retoma com --resume e confere a foto e o conferir.py;
 6. faz um comando falhar com uma restrição CHECK NOT VALID, confere o
    resultado partial e o código 3, remove a restrição, retoma e compara de novo;
-7. confere que retomar uma aplicação terminada é recusado.
+7. confere que retomar uma aplicação terminada é recusado;
+8. aplica com 4 workers e compara a foto, ids seriais incluídos; derruba uma
+   aplicação com 4 workers segurando subjects, no meio do grupo da carga,
+   depois que as tarefas seguintes confirmaram, e retoma com 4 workers.
 
 Com --manter, as pastas criadas em runs/AcmeEdu ficam; sem ele, saem quando
 todas as verificações passam.
@@ -208,16 +211,20 @@ def blocked_backend(fragment):
     return rows[0][0] if rows else None
 
 
-def crash_before_commit(run_dir):
-    """Mata uma aplicação --commit task com os comandos de enrollments executados e sem COMMIT."""
+def crash_before_commit(run_dir, table='enrollments', extra=(), confirmed_first=()):
+    """Mata uma aplicação --commit task com os comandos de ``table`` executados e sem COMMIT.
+
+    ``confirmed_first`` lista as tarefas que precisam estar confirmadas antes
+    da queda: com workers, as que rodam enquanto ``table`` espera o lock.
+    """
 
     folder_before = set(os.listdir(os.path.join(run_dir, 'aplicacoes')))
     with tempfile.NamedTemporaryFile('w+', suffix='.log', delete=False) as log:
         log_path = log.name
     with open(log_path, 'w', encoding='utf-8') as log:
         process = subprocess.Popen(
-            [sys.executable, 'Aplicar.py', run_dir, '--commit', 'task'], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-            env=target_env(), start_new_session=True,
+            [sys.executable, 'Aplicar.py', run_dir, '--commit', 'task', *extra], cwd=ROOT, stdout=log,
+            stderr=subprocess.STDOUT, env=target_env(), start_new_session=True,
         )
     data_lock = connect(autocommit=False)
     control_lock = connect(autocommit=False)
@@ -225,14 +232,20 @@ def crash_before_commit(run_dir):
         folder = wait_for(lambda: newest_application(run_dir, folder_before), 'a pasta da aplicação')
         # The prepare phase committed: TRUNCATE no longer holds enrollments.
         wait_for(lambda: any(piece['file'].startswith('01_') for piece in mirror_pieces(folder)), 'o trecho da preparação')
-        data_lock.cursor().execute('LOCK TABLE public.enrollments IN ACCESS EXCLUSIVE MODE')
-        wait_for(lambda: blocked_backend('enrollments'), 'a aplicação parar em enrollments')
+        data_lock.cursor().execute(f'LOCK TABLE public.{table} IN ACCESS EXCLUSIVE MODE')
+        wait_for(lambda: blocked_backend(table), f'a aplicação parar em {table}')
+        wanted = set(confirmed_first)
+        wait_for(lambda: wanted <= {piece['task'] for piece in mirror_pieces(folder)}, f'as tarefas {sorted(wanted)}')
         control_lock.cursor().execute('LOCK TABLE hermes.aplicacao_trechos IN SHARE MODE')
         data_lock.rollback()
-        backend = wait_for(lambda: blocked_backend('INSERT INTO hermes.aplicacao_trechos'), 'o registro do progresso')
+        wait_for(lambda: blocked_backend('INSERT INTO hermes.aplicacao_trechos'), 'o registro do progresso')
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()
-        query('SELECT pg_catalog.pg_terminate_backend(%s)', backend)
+        for (backend,) in query(
+            "SELECT pid FROM pg_catalog.pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND query LIKE 'INSERT INTO hermes.aplicacao_trechos%%'"
+        ):
+            query('SELECT pg_catalog.pg_terminate_backend(%s)', backend)
     finally:
         data_lock.rollback()
         control_lock.rollback()
@@ -341,8 +354,44 @@ def prove(run_dir):
     checks.append(Check('recusa retomar uma aplicação terminada', code == 1 and 'já terminou' in output,
                         last_lines(output)))
 
-    timing = f'single {single_seconds:.1f} s, task {task_seconds:.1f} s'
+    parallel_checks, parallel_seconds = prove_parallel(run_dir, reference)
+    checks += parallel_checks
+    timing = f'single {single_seconds:.1f} s, task {task_seconds:.1f} s, task com 4 workers {parallel_seconds:.1f} s'
     return checks, timing
+
+
+def prove_parallel(run_dir, reference):
+    checks = []
+    code, output, folder, seconds = apply(run_dir, '--commit', 'task', '--workers', '4')
+    checks.append(Check('4 workers: termina em committed', code == 0 and 'Resultado: committed' in output,
+                        last_lines(output)))
+    checks.append(Check('4 workers: destino igual ao da referência, ids seriais incluídos',
+                        not differences(photo(), reference), differences(photo(), reference)))
+    report = json.load(open(os.path.join(folder, 'relatorio.json'), encoding='utf-8')) if folder else {}
+    rows = piece_rows(application_of(run_dir, folder)) if folder else []
+    checks.append(Check('4 workers: uma linha de controle por trecho', rows and len(rows) == report['pieces']['total'],
+                        f"{len(rows)} linhas"))
+
+    others = ('courses', 'students', 'teachers', 'classes', 'enrollments')
+    folder = crash_before_commit(run_dir, table='subjects', extra=('--workers', '4'), confirmed_first=others)
+    confirmed = {row[2] for row in piece_rows(application_of(run_dir, folder))}
+    after_crash = photo()
+    checks.append(Check('queda no grupo: subjects voltou e as tarefas depois dele ficaram',
+                        'subjects' not in confirmed and set(others) <= confirmed
+                        and after_crash['tables']['subjects'][0] == 0 and after_crash['tables']['enrollments'][0] > 0,
+                        f'confirmadas {sorted(task for task in confirmed if task)}'))
+
+    code, output, _, _ = apply(run_dir, '--resume', os.path.basename(folder), '--workers', '4')
+    resumed = json.load(open(os.path.join(folder, 'relatorio.json'), encoding='utf-8'))
+    checks.append(Check('queda no grupo: retomada com 4 workers termina em committed',
+                        code == 0 and resumed['result'] == 'committed', last_lines(output)))
+    checks.append(Check('queda no grupo: destino igual ao da referência', not differences(photo(), reference),
+                        differences(photo(), reference)))
+    checks.append(Check('queda no grupo: contadores iguais aos da aplicação limpa',
+                        [entry['executed'] for entry in resumed['files']] == [entry['executed'] for entry in report['files']],
+                        [entry['executed'] for entry in resumed['files']]))
+    checks.append(conferir('depois da retomada com 4 workers'))
+    return checks, seconds
 
 
 def main(argv=None):

@@ -39,6 +39,9 @@ class Piece:
     task: str = None
     sequence: int = None
     last_in_file: bool = False
+    # Line of the artifact where the piece starts, and what its task writes (from the generation checkpoint).
+    first_line: int = 1
+    writes: dict = None
 
     def label(self) -> str:
         task = f' ({self.task})' if self.task else ''
@@ -75,6 +78,73 @@ class PiecePlan:
         return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
+@dataclass(frozen=True)
+class Group:
+    """Task pieces that may run at the same time, in worker sessions.
+
+    ``waits[i]`` lists the indexes of the earlier pieces of the group that
+    piece ``i`` waits for, because they write one of its tables: the inserts
+    of each table reach the target in file order.
+    """
+
+    pieces: tuple
+    waits: tuple
+
+    @property
+    def file(self) -> str:
+        return self.pieces[0].file
+
+
+def plan_steps(plan: PiecePlan, workers: int = 1) -> list:
+    """The pieces of the plan as steps: a ``Piece`` runs alone in the main session, a ``Group`` in workers.
+
+    A group gathers consecutive task pieces of the same artifact and
+    sequence whose task writes are known and hold no native write. Any
+    other piece runs alone and splits the groups. With one worker every
+    piece runs alone.
+    """
+
+    steps = []
+    run = []
+
+    def close_run():
+        if len(run) > 1:
+            steps.append(_group(run))
+        else:
+            steps.extend(run)
+        run.clear()
+
+    for piece in plan.pieces:
+        if workers > 1 and _runs_in_parallel(piece):
+            if run and (run[-1].file, run[-1].sequence) != (piece.file, piece.sequence):
+                close_run()
+            run.append(piece)
+            continue
+        close_run()
+        steps.append(piece)
+    close_run()
+    return steps
+
+
+def unknown_writes(plan: PiecePlan) -> list:
+    """Task pieces without the record of what their task writes: they run alone."""
+
+    return [piece for piece in plan.pieces if piece.kind == TASK_PIECE and piece.writes is None]
+
+
+def _runs_in_parallel(piece: Piece) -> bool:
+    return piece.kind == TASK_PIECE and piece.writes is not None and not piece.writes.get('native')
+
+
+def _group(pieces: list) -> Group:
+    tables = [set(piece.writes.get('entities') or ()) for piece in pieces]
+    waits = tuple(
+        tuple(earlier for earlier in range(index) if tables[earlier] & tables[index])
+        for index in range(len(pieces))
+    )
+    return Group(tuple(pieces), waits)
+
+
 def plan_pieces(run, commit: str) -> PiecePlan:
     """Pieces of the artifacts of ``run`` for the commit unit ``commit``."""
 
@@ -82,51 +152,102 @@ def plan_pieces(run, commit: str) -> PiecePlan:
         pieces = [_whole(artifact.name, os.path.getsize(artifact.path)) for artifact in run.artifacts]
         return PiecePlan(commit, tuple(pieces), {})
 
-    digests = {artifact.name: file_digest(artifact.path) for artifact in run.artifacts}
     phases = generation_phases(run.run_dir) if commit == TASK else None
+    digests = {}
     pieces = []
     notes = []
     for artifact in run.artifacts:
-        digest = digests[artifact.name]
+        candidates = _candidate_boundaries(phases, artifact) if commit == TASK else ()
+        digest, lines = scan_artifact(artifact.path, candidates)
+        digests[artifact.name] = digest
         marks = []
         if commit == TASK:
             marks, reason = _usable_marks(phases, artifact, digest)
             if reason:
                 notes.append((artifact.name, reason))
-        pieces.extend(_artifact_pieces(artifact.name, digest['size'], marks))
+        pieces.extend(_artifact_pieces(artifact.name, digest['size'], marks, lines))
     return PiecePlan(commit, tuple(pieces), digests, tuple(notes))
 
 
 def file_digest(path: str) -> dict:
+    return scan_artifact(path)[0]
+
+
+def scan_artifact(path: str, boundaries=()):
+    """Size and sha256 of an artifact, and the line where each of ``boundaries`` starts.
+
+    Lines end at ``\\n``, ``\\r\\n`` or ``\\r``, as the target sessions read them, so a
+    piece read from a boundary numbers its commands as the whole artifact would.
+    """
+
+    wanted = sorted({boundary for boundary in boundaries if boundary > 0})
+    lines = {0: 1}
     digest = hashlib.sha256()
     size = 0
+    breaks = 0
+    after_cr = False
     with open(path, 'rb') as artifact:
         for chunk in iter(lambda: artifact.read(_CHUNK), b''):
             digest.update(chunk)
+            start = 0
+            while wanted and wanted[0] <= size + len(chunk):
+                cut = wanted.pop(0) - size
+                counted, after_cr = _line_breaks(chunk[start:cut], after_cr)
+                breaks += counted
+                lines[size + cut] = breaks + 1
+                start = cut
+            counted, after_cr = _line_breaks(chunk[start:], after_cr)
+            breaks += counted
             size += len(chunk)
-    return {'size': size, 'sha256': digest.hexdigest()}
+    return {'size': size, 'sha256': digest.hexdigest()}, lines
+
+
+def _line_breaks(data: bytes, after_cr: bool):
+    """Line breaks in ``data``, a \\r\\n split between two calls counted once, and whether it ends in \\r."""
+
+    if not data:
+        return 0, after_cr
+    count = data.count(b'\n') + data.count(b'\r') - data.count(b'\r\n')
+    if after_cr and data[:1] == b'\n':
+        count -= 1
+    return count, data[-1:] == b'\r'
+
+
+def _candidate_boundaries(phases, artifact) -> list:
+    """Boundaries of the marks of an artifact, before they are checked against it."""
+
+    if phases is None:
+        return []
+    info = phases['phases'].get(artifact.phase) or {}
+    boundaries = []
+    for mark in info.get('marks') or []:
+        for key in ('start', 'end'):
+            if isinstance(mark.get(key), int):
+                boundaries.append(mark[key])
+    return boundaries
 
 
 def _whole(file: str, size: int) -> Piece:
     return Piece(file, 1, ARTIFACT, 0, size, last_in_file=True)
 
 
-def _artifact_pieces(file: str, size: int, marks: list) -> list:
+def _artifact_pieces(file: str, size: int, marks: list, lines: dict) -> list:
     if not marks:
         return [_whole(file, size)]
     ranges = []
     position = 0
     for mark in marks:
         if mark['start'] > position:
-            ranges.append((BETWEEN, position, mark['start'], None, None))
-        ranges.append((TASK_PIECE, mark['start'], mark['end'], mark['name'], mark.get('sequence')))
+            ranges.append((BETWEEN, position, mark['start'], None, None, None))
+        ranges.append((TASK_PIECE, mark['start'], mark['end'], mark['name'], mark.get('sequence'), mark.get('writes')))
         position = mark['end']
     if size > position:
-        ranges.append((BETWEEN, position, size, None, None))
+        ranges.append((BETWEEN, position, size, None, None, None))
     last = len(ranges)
     return [
-        Piece(file, index, kind, start, end, task, sequence, last_in_file=index == last)
-        for index, (kind, start, end, task, sequence) in enumerate(ranges, 1)
+        Piece(file, index, kind, start, end, task, sequence, last_in_file=index == last, first_line=lines[start],
+              writes=writes)
+        for index, (kind, start, end, task, sequence, writes) in enumerate(ranges, 1)
     ]
 
 

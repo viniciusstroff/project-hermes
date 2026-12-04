@@ -52,12 +52,15 @@ def make_task_run(tmpdir, layout, status='success', **options):
     """Run directory whose artifacts are made of parts, with a generation checkpoint.
 
     ``layout`` maps each artifact to its parts: ``(task, text)``, with
-    ``task`` None for text outside tasks. The checkpoint records one mark per
-    task, with positions and sha256 in bytes as the generation records them,
-    and every phase closed.
+    ``task`` None for text outside tasks, or ``(task, text, writes)``, with
+    the tables the task writes, ``'native'`` for a task with native SQL or
+    None when the generation did not record it. By default a task writes a
+    table named after it. The checkpoint records one mark per task, with
+    positions and sha256 in bytes as the generation records them, and every
+    phase closed.
     """
 
-    files = {name: ''.join(text for _, text in parts) for name, parts in layout.items()}
+    files = {name: ''.join(part[1] for part in parts) for name, parts in layout.items()}
     run_dir = make_run(tmpdir, files=files, **options)
     write_generation_checkpoint(run_dir, layout, status)
     return run_dir
@@ -71,15 +74,21 @@ def write_generation_checkpoint(run_dir, layout, status='success'):
         digest = hashlib.sha256()
         position = 0
         marks = []
-        for task, text in parts:
+        for part in parts:
+            task, text = part[0], part[1]
             data = text.encode('utf-8')
             start, start_sha256 = position, digest.hexdigest()
             digest.update(data)
             position += len(data)
             if task is not None:
+                tables = part[2] if len(part) > 2 else [task]
+                if tables == 'native':
+                    writes = {'entities': [], 'native': True}
+                else:
+                    writes = None if tables is None else {'entities': sorted(tables), 'native': False}
                 marks.append({
                     'name': task, 'sequence': 1, 'start': start, 'start_sha256': start_sha256,
-                    'end': position, 'sha256': digest.hexdigest(),
+                    'end': position, 'sha256': digest.hexdigest(), 'writes': writes,
                 })
         phases[name[3:].rsplit('.', 1)[0]] = {'marks': marks, 'closed': {'size': position, 'sha256': digest.hexdigest()}}
     with open(os.path.join(run_dir, 'checkpoint.json'), 'w', encoding='utf-8') as checkpoint_file:
@@ -118,10 +127,12 @@ class FakeServer:
     from the start when ``control`` is true, as if a DBA created it.
     """
 
-    def __init__(self, control=False):
+    def __init__(self, control=False, legacy_pieces=False):
         self.committed = []
         self.schema = control
         self.tables = {'pieces': control, 'discarded': control}
+        # A control table of an earlier version, without the column erros.
+        self.errors_column = not legacy_pieces
         # Rows of hermes.aplicacao_trechos as tuples, in insert order, and of hermes.aplicacoes_descartadas.
         self.pieces = []
         self.discarded = {}
@@ -270,6 +281,11 @@ class FakeConnection:
     def _run(self, sql, params):
         if 'to_regnamespace' in sql:
             return [(self._exists('schema'), self._exists('pieces'), self._exists('discarded'))]
+        if "attname = 'erros'" in sql:
+            return [(self.server.errors_column,)]
+        if sql.startswith('ALTER TABLE hermes.aplicacao_trechos ADD COLUMN'):
+            self.pending_control.append(('errors_column',))
+            return None
         if sql.startswith('CREATE SCHEMA') and 'hermes' in sql:
             self.pending_control.append(('schema',))
             return None
@@ -329,7 +345,10 @@ class FakeConnection:
 
     def _insert_piece(self, params):
         self._require('pieces')
-        row = tuple(json.loads(value) if index in (1, 8, 9, 10) else value for index, value in enumerate(params))
+        if not self.server.errors_column:
+            self.aborted = True
+            raise FakeDatabaseError('column "erros" of relation "aplicacao_trechos" does not exist', '42703')
+        row = tuple(json.loads(value) if index in (1, 8, 9, 10, 11) else value for index, value in enumerate(params))
         key = (row[0], row[2], row[3])
         existing = [*self.server.pieces, *(change[1] for change in self.pending_control if change[0] == 'piece')]
         if any((other[0], other[2], other[3]) == key for other in existing):
@@ -369,6 +388,8 @@ class FakeConnection:
             self.server.pieces.append(change[1])
         elif change[0] == 'discard':
             self.server.discarded[change[1]] = change[2]
+        elif change[0] == 'errors_column':
+            self.server.errors_column = True
 
     # Transactions ---------------------------------------------------------------
 
@@ -392,7 +413,7 @@ class FakeConnection:
 
 PIECE_COLUMNS = (
     'aplicacao', 'impressao', 'artefato', 'trecho', 'tarefa', 'inicio', 'fim', 'ultimo', 'estado', 'posicao',
-    'contadores',
+    'contadores', 'erros',
 )
 
 

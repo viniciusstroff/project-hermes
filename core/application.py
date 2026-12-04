@@ -58,8 +58,11 @@ class ProgressRecord:
     pieces of ``file`` from 1 and ``start`` and ``end`` are its bytes.
     ``last`` marks the last piece of the application. ``state`` is the
     ``resume_state()`` of the session at the end of the piece. ``position``
-    has the next command, the next line and the size of the errors file;
-    ``counters`` has the counters of ``file`` up to the end of the piece.
+    has the commands and the lines of the piece and, for a piece run in the
+    main session, the size of the errors file after it. ``counters`` are
+    those of the piece alone. ``errors`` holds the errors of a piece run by
+    a worker, which reach the errors file only when the results are merged
+    in file order.
     """
 
     application: str
@@ -73,6 +76,7 @@ class ProgressRecord:
     state: dict
     position: dict
     counters: dict
+    errors: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)

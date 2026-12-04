@@ -29,7 +29,7 @@ Também inclui um plano para desacoplar a forma de saída da migração. Hoje o 
 | 9 | Limpar código legado e utilitários obsoletos (feito) | Baixo | Baixo |
 | 10 | Criar interface gráfica para leigos/configuração assistida de migrações | Alto | Alto |
 | 11 | Criar camada de execução performática para migrações pesadas, com opção de executor Go (carga com COPY feita) | Alto | Muito alto |
-| 12 | Adicionar paralelismo e streaming controlados (primeira parte feita) | Alto | Muito alto |
+| 12 | Adicionar paralelismo e streaming controlados (paralelismo na geração e na aplicação feito) | Alto | Muito alto |
 | 13 | Registrar checkpoints do estado atual da migração (geração e aplicação feitas) | Médio | Alto |
 | 14 | Evoluir logs, métricas e relatórios de execução (primeira parte feita) | Médio | Alto |
 | 15 | Avaliar migração em tempo real com Debezium | Alto | Alto |
@@ -230,7 +230,7 @@ A combinação `MirrorOutput(SqlFileOutput, DirectDatabaseOutput(mode='rollback'
 - medir a política `continue` numa carga real antes de usá-la num banco com réplica
 - medir se o túnel SSH até o destino derruba a conexão ociosa numa geração longa com `--output direct`
 - medir o output direto numa carga real e decidir se vale agrupar operações para reduzir o custo por comando
-- aplicar em paralelo, por várias conexões; o checkpoint na aplicação, pré-requisito disso, já existe (ver itens 12 e 13)
+- aplicar em paralelo, por várias conexões (feito pela `aplicar-trechos-em-paralelo`, ver item 12)
 
 ### Escolha do output
 
@@ -564,7 +564,7 @@ O Go não deve virar a camada de regra da migração. Ele deve executar trabalho
 
 A change `paralelizar-geracao-de-tarefas-independentes` implementou o paralelismo entre tarefas. O script do cliente declara tarefas com `@task(nome, sequence=1)`. As da mesma sequência rodam juntas com `--workers N`, em threads ou em processos (`--worker-mode`). O processo principal junta o resultado delas ao arquivo da fase na ordem declarada, sem mudar os artefatos. Na AcmeEdu, os artefatos saíram iguais com 1, 2 e 4 workers nos dois modos. O tempo não caiu de forma clara, porque a geração dela leva cerca de 1 s contra um banco local.
 
-Ficam para depois: medir numa carga real com a origem remota, a leitura em streaming, o paralelismo dentro de uma tarefa (por faixa de chave ou partição), dependências por `after=` além da sequência e a aplicação paralela. O pré-requisito dela, o checkpoint na aplicação, foi entregue pela `registrar-checkpoints-da-aplicacao` (item 13); falta uma numeração de comandos que não dependa da leitura em ordem.
+Ficam para depois: medir numa carga real com a origem remota, a leitura em streaming, o paralelismo dentro de uma tarefa (por faixa de chave ou partição) e dependências por `after=` além da sequência. A aplicação paralela foi entregue pela `aplicar-trechos-em-paralelo`, sobre o checkpoint da aplicação (item 13): ela roda junto os trechos de tarefa da mesma sequência que gravam tabelas disjuntas, com o destino e o relatório iguais aos da aplicação em sequência.
 
 Hoje a migração é pensada como uma sequência previsível de etapas. Isso favorece rastreabilidade, mas limita desempenho em bases grandes. Futuramente, o motor pode executar partes independentes em paralelo e processar dados em streaming, sem carregar tudo em memória.
 
@@ -615,6 +615,8 @@ O streaming deve ser tratado como contrato do `SourceAdapter` e do `ExecutionAda
 ## 13 — Registrar checkpoints do estado atual da migração
 
 A change `registrar-checkpoints-da-geracao` implementou o checkpoint da geração. O nome de cada tarefa é a identidade dela no `checkpoint.json`, que guarda a posição da tarefa no arquivo da fase e o sha256 do arquivo até ali. Com `--resume`, uma geração que falhou continua na mesma pasta, pulando as tarefas concluídas, desde que a impressão digital da execução e a contagem da origem não tenham mudado. Na AcmeEdu, uma geração derrubada parando a V1 no meio da carga retomou sem gerar de novo as tarefas concluídas. Os arquivos saíram iguais aos de uma geração limpa.
+
+A change `aplicar-trechos-em-paralelo` implementou a aplicação paralela: com `--commit task --workers N`, os trechos de tarefa da mesma sequência que gravam tabelas disjuntas rodam ao mesmo tempo, em sessões próprias, e o destino e o relatório saem iguais aos da aplicação em sequência, ids seriais incluídos. Na AcmeEdu, a fase `03` caiu de 4,8 s para 3,2 s com 4 workers. Ficam para depois: processos em vez de threads, quando o separador for o gargalo medido, e grupos entre sequências diferentes.
 
 A change `registrar-checkpoints-da-aplicacao` implementou o checkpoint da aplicação. Com `--commit task`, cada tarefa do `checkpoint.json` da geração e cada intervalo entre tarefas vira um trecho confirmado com o seu progresso, gravado no destino (`hermes.aplicacao_trechos`) na mesma transação dos comandos. `Aplicar.py --resume` continua do primeiro trecho não confirmado, com o estado da sessão, os contadores e o `erros.txt` do último trecho confirmado. Uma aplicação nova recusa um destino com aplicação incompleta, salvo com `--discard-incomplete`. Os testes interrompem a aplicação em cada comando, antes de cada `COMMIT` e entre o `COMMIT` e o espelho local, e a retomada deixa o destino e o relatório iguais aos de uma aplicação limpa.
 

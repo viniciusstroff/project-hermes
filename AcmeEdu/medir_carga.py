@@ -80,13 +80,13 @@ def commands_of(run_dir):
     }
 
 
-def measure(label, load, min_rows, rounds, reference, created):
+def measure(label, load, min_rows, rounds, reference, created, apply_args=()):
     durations, generations, executed, same = [], [], set(), True
     commands = None
     for _ in range(rounds):
         run_dir, generation = generate(load, min_rows)
         created.append(run_dir)
-        code, output, folder, _ = apply(run_dir)
+        code, output, folder, _ = apply(run_dir, *apply_args)
         if code != 0 or folder is None:
             raise RuntimeError(f'a aplicação de {label} falhou:\n{output}')
         with open(os.path.join(folder, 'relatorio.json'), encoding='utf-8') as report_file:
@@ -112,17 +112,21 @@ def main(argv=None):
     parser.add_argument('--rodadas', type=int, default=3)
     parser.add_argument('--minimos', default='2,3,5', help='mínimos de linhas por bloco COPY, separados por vírgula')
     parser.add_argument('--manter', action='store_true', help='mantém as pastas criadas em runs/AcmeEdu')
+    parser.add_argument('--workers', type=int, default=0,
+                        help='aplica com --commit task e N workers; sem a opção, numa transação só')
     args = parser.parse_args(argv)
+    apply_args = ('--commit', 'task', '--workers', str(args.workers)) if args.workers else ()
 
     reference = [None]
     created = []
     results = []
     try:
         print('Medindo insert', flush=True)
-        results.append(measure('insert', 'insert', 3, args.rodadas, reference, created))
+        results.append(measure('insert', 'insert', 3, args.rodadas, reference, created, apply_args))
         for min_rows in (int(value) for value in args.minimos.split(',')):
             print(f'Medindo copy com mínimo {min_rows}', flush=True)
-            results.append(measure(f'copy, mínimo {min_rows}', 'copy', min_rows, args.rodadas, reference, created))
+            results.append(measure(f'copy, mínimo {min_rows}', 'copy', min_rows, args.rodadas, reference, created,
+                                   apply_args))
         check = conferir('depois da carga com copy')
     finally:
         if not args.manter:

@@ -76,6 +76,7 @@ def run_application(
     commit: str = None,
     resume: str = None,
     discard_incomplete: bool = False,
+    workers: int = 1,
 ) -> int:
     """Apply ``run_dir`` to the target of ``config`` and return the process exit code.
 
@@ -99,6 +100,7 @@ def run_application(
             resume=resume,
             discard_incomplete=discard_incomplete,
             log=log,
+            workers=workers,
         )
     except ConnectionConfigError as exc:
         log(f'[ERRO] {exc}')
@@ -108,6 +110,8 @@ def run_application(
         return EXIT_FAILED
 
     log(f'Destino ({run.target_adapter}): {target_label(config)}')
+    if workers > 1:
+        log(f'Workers: {workers}, para os trechos de tarefa que não gravam as mesmas tabelas')
     if resume:
         settings = f'política de erro: {applier.on_error}, commit: {applier.commit}' if applier.commit else (
             'política de erro e commit da primeira tentativa'

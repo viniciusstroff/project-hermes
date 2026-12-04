@@ -12,7 +12,7 @@ The applier reads the commands from artifact files after the generation; the
 direct output reads them from the operations during the generation.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from core.application import (
     ArtifactReadError,
@@ -144,13 +144,20 @@ def resolve_mode(mode: str, on_error: str, capabilities, adapter: str, commit: s
 
 @dataclass(frozen=True)
 class CommandItem:
-    """A command with its place in the run, as the report shows it."""
+    """A command with its place in the run, as the report shows it.
+
+    ``piece`` names the piece of a command run by a worker, whose number
+    counts from the start of the piece.
+    """
 
     file: str
     number: int
     command: Command
+    piece: str = None
 
     def location(self) -> str:
+        if self.piece:
+            return f'{self.piece}, comando {self.number} do trecho, linha {self.command.line}'
         return f'{self.file}, comando {self.number}, linha {self.command.line}'
 
 
@@ -181,7 +188,7 @@ class StopPolicy:
             self._fail(self._pending[exc.position], exc.cause)
         except CommandPartError as exc:
             # The row of the block that failed, with its own line.
-            self._fail(CommandItem(current.file, current.number, exc.part), exc.cause)
+            self._fail(replace(current, command=exc.part), exc.cause)
         except Exception as exc:
             if current is None:
                 raise

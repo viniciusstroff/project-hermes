@@ -39,6 +39,7 @@ _CREATE_PIECES = (
     'aplicacao text NOT NULL, impressao jsonb NOT NULL, artefato text NOT NULL, trecho integer NOT NULL, '
     'tarefa text, inicio bigint NOT NULL, fim bigint NOT NULL, ultimo boolean NOT NULL, '
     'estado jsonb NOT NULL, posicao jsonb NOT NULL, contadores jsonb NOT NULL, '
+    "erros jsonb NOT NULL DEFAULT '[]'::jsonb, "
     'confirmado_em timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp(), '
     'PRIMARY KEY (aplicacao, artefato, trecho))'
 )
@@ -48,14 +49,22 @@ _CREATE_DISCARDED = (
     'descartada_em timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp())'
 )
 _SELECT_PIECES = (
-    'SELECT aplicacao, impressao, artefato, trecho, tarefa, inicio, fim, ultimo, estado, posicao, contadores '
+    'SELECT aplicacao, impressao, artefato, trecho, tarefa, inicio, fim, ultimo, estado, posicao, contadores, erros '
     'FROM hermes.aplicacao_trechos ORDER BY aplicacao, artefato, trecho'
+)
+# A control table created before the parallel application has no column for the errors of a piece.
+_ERRORS_COLUMN_EXISTS = (
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'hermes.aplicacao_trechos'::regclass "
+    "AND attname = 'erros' AND NOT attisdropped)"
+)
+_ADD_ERRORS_COLUMN = (
+    "ALTER TABLE hermes.aplicacao_trechos ADD COLUMN IF NOT EXISTS erros jsonb NOT NULL DEFAULT '[]'::jsonb"
 )
 _SELECT_DISCARDED = 'SELECT aplicacao, descartada_por FROM hermes.aplicacoes_descartadas'
 _INSERT_PIECE = (
     'INSERT INTO hermes.aplicacao_trechos '
-    '(aplicacao, impressao, artefato, trecho, tarefa, inicio, fim, ultimo, estado, posicao, contadores) '
-    'VALUES (%s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)'
+    '(aplicacao, impressao, artefato, trecho, tarefa, inicio, fim, ultimo, estado, posicao, contadores, erros) '
+    'VALUES (%s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb)'
 )
 _INSERT_DISCARDED = 'INSERT INTO hermes.aplicacoes_descartadas (aplicacao, descartada_por) VALUES (%s, %s)'
 # Settings changed by SET or set_config in the session. client_encoding belongs to _open().
@@ -224,6 +233,11 @@ class PostgresSession:
     def close(self):
         self.connection.close()
 
+    def cancel(self):
+        """Cancel the command running on this connection, from another thread."""
+
+        self.connection.cancel()
+
     # Progress -----------------------------------------------------------------
 
     def prepare_progress(self):
@@ -239,6 +253,10 @@ class PostgresSession:
             self._cursor.execute(_CREATE_SCHEMA)
         if not pieces:
             self._cursor.execute(_CREATE_PIECES)
+        else:
+            self._cursor.execute(_ERRORS_COLUMN_EXISTS)
+            if not _values(self._cursor.fetchone())[0]:
+                self._cursor.execute(_ADD_ERRORS_COLUMN)
         if not discarded:
             self._cursor.execute(_CREATE_DISCARDED)
         self.connection.commit()
@@ -260,7 +278,7 @@ class PostgresSession:
         self._cursor.execute(_INSERT_PIECE, (
             record.application, json.dumps(record.fingerprint), record.file, record.piece, record.task,
             record.start, record.end, record.last, json.dumps(record.state), json.dumps(record.position),
-            json.dumps(record.counters),
+            json.dumps(record.counters), json.dumps(list(record.errors)),
         ))
 
     def record_discard(self, application: str, discarded_by: str):
@@ -293,7 +311,7 @@ def _values(row) -> tuple:
 def _from_json_columns(values: tuple) -> tuple:
     """Columns of a piece row, with the jsonb ones as Python values whatever the driver returned."""
 
-    json_columns = {1, 8, 9, 10}
+    json_columns = {1, 8, 9, 10, 11}
     return tuple(
         json.loads(value) if index in json_columns and isinstance(value, str) else value
         for index, value in enumerate(values)
