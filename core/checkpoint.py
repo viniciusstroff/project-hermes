@@ -393,6 +393,8 @@ class CheckpointedFileOutput(FileOutput):
     def _close_phase(self):
         if self.phase is None:
             return
+        # What the renderer holds belongs to this phase.
+        self._accept(self._renderer.close())
         if self._frozen:
             if self.position != self._skip_until:
                 raise CheckpointError(
@@ -430,17 +432,28 @@ class CheckpointedFileOutput(FileOutput):
     # Writing ------------------------------------------------------------------
 
     def write(self, operation):
-        rendered = self.target.render(operation)
-        if self._skipping():
-            self._skip_bytes(''.join(rendered).encode('utf-8'))
+        self._accept(self._renderer.feed(operation))
+
+    def flush(self):
+        self._accept(self._renderer.close())
+        if not self._skipping():
+            self._drain()
+
+    def _accept(self, texts: list):
+        """Hash what the renderer gives out, or compare it with the artifact in skip mode."""
+
+        if not texts:
             return
-        for text in rendered:
+        if self._skipping():
+            self._skip_bytes(''.join(texts).encode('utf-8'))
+            return
+        for text in texts:
             data = text.encode('utf-8')
             self._hash.update(data)
             self.position += len(data)
-        self._write_buffer.extend(rendered)
+        self._write_buffer.extend(texts)
         if len(self._write_buffer) >= self.buffer_size:
-            self.flush()
+            self._drain()
 
     def include_file(self, path: str):
         if self._skipping():
@@ -475,6 +488,10 @@ class CheckpointedFileOutput(FileOutput):
     def resumed_task(self, name: str):
         """The recorded mark of ``name`` when it is the next confirmed task, else None."""
 
+        if not self._skipping():
+            return None
+        # Rows held by the renderer leave the position behind.
+        self.flush()
         if not self._skipping():
             return None
         if not self._pending_marks:

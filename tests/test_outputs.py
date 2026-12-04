@@ -303,7 +303,7 @@ class FileOutputTest(unittest.TestCase):
             self.assertEqual(read_file(self.artifacts.command_path('load_transformed_data', 'sql')), f'-- {success}\n')
 
     def test_describe_identifies_file_output_and_format(self):
-        self.assertEqual(FileOutput(self.artifacts, PG).describe(), {'type': 'file', 'format': 'sql'})
+        self.assertEqual(FileOutput(self.artifacts, PG).describe(), {'type': 'file', 'format': 'sql', 'load': 'insert'})
 
     def test_extension_and_commands_come_from_the_target(self):
         output = FileOutput(self.artifacts, JsonLinesTarget())
@@ -315,7 +315,7 @@ class FileOutputTest(unittest.TestCase):
 
         path = os.path.join(self.artifacts.commands_dir, '03_load_transformed_data.jsonl')
         self.assertEqual(read_file(path), '{"payload": "a"}\n')
-        self.assertEqual(output.describe(), {'type': 'file', 'format': 'jsonl'})
+        self.assertEqual(output.describe(), {'type': 'file', 'format': 'jsonl', 'load': 'insert'})
         self.assertEqual(
             self.artifacts.artifacts(),
             [{'phase': 'load_transformed_data', 'path': 'comandos/03_load_transformed_data.jsonl', 'format': 'jsonl'}],
@@ -468,7 +468,7 @@ class OutputAdapterIntegrationTest(unittest.TestCase):
         with open(context.artifacts.manifest_path, encoding='utf-8') as manifest_file:
             manifest_text = manifest_file.read()
         manifest = json.loads(manifest_text)
-        self.assertEqual(manifest['output'], {'type': 'file', 'format': 'sql'})
+        self.assertEqual(manifest['output'], {'type': 'file', 'format': 'sql', 'load': 'insert'})
         self.assertEqual(manifest['sources']['v1']['host'], 'source-db')
         self.assertEqual(manifest['target']['server_version'], '16.4')
         self.assertNotIn('server_version', manifest['sources']['v1'])
@@ -640,7 +640,7 @@ class MirrorOutputTest(unittest.TestCase):
 
             self.assertEqual(
                 output.describe(),
-                {'type': 'mirror', 'outputs': [{'type': 'file', 'format': 'jsonl'}, {'type': 'file', 'format': 'jsonl'}]},
+                {'type': 'mirror', 'outputs': [{'type': 'file', 'format': 'jsonl', 'load': 'insert'}, {'type': 'file', 'format': 'jsonl', 'load': 'insert'}]},
             )
 
 

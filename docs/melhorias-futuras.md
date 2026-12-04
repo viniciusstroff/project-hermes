@@ -28,7 +28,7 @@ Também inclui um plano para desacoplar a forma de saída da migração. Hoje o 
 | 8 | Revisar estratégias e expressões dependentes de dialeto (feito) | Médio | Médio |
 | 9 | Limpar código legado e utilitários obsoletos (feito) | Baixo | Baixo |
 | 10 | Criar interface gráfica para leigos/configuração assistida de migrações | Alto | Alto |
-| 11 | Criar camada de execução performática para migrações pesadas, com opção de executor Go | Alto | Muito alto |
+| 11 | Criar camada de execução performática para migrações pesadas, com opção de executor Go (carga com COPY feita) | Alto | Muito alto |
 | 12 | Adicionar paralelismo e streaming controlados (primeira parte feita) | Alto | Muito alto |
 | 13 | Registrar checkpoints do estado atual da migração (geração e aplicação feitas) | Médio | Alto |
 | 14 | Evoluir logs, métricas e relatórios de execução (primeira parte feita) | Médio | Alto |
@@ -469,6 +469,8 @@ Essa melhoria fica mais viável depois de:
 
 ## 11 — Criar camada de execução performática para migrações pesadas, com opção de executor Go
 
+A change `carregar-com-copy-no-postgres` fez a primeira tentativa pedida abaixo, a carga em massa do banco antes de outra linguagem. Com `TARGET_LOAD=copy`, inserts seguidos na mesma tabela viram blocos `COPY ... FROM stdin`, e a geração falha quando o `COPY` leria um valor de outro jeito que o `INSERT`. Na AcmeEdu, com seis rodadas de cada modo numa máquina carregada, a fase `03` levou 5,9 s de mediana com `INSERT` e 3,1 s com `COPY`. O arquivo caiu de 10.831 comandos para 4.657 `INSERT` e 9 blocos, e o destino saiu igual. O ganho fica limitado pelos 4.645 inserts que o `MultiTargetMigration` intercala entre tabelas. Ficam para depois: medir num cliente grande, reordenar inserts por entidade dentro de uma tarefa, o `pg_dump` sem `--column-inserts` com leitura em streaming do bloco e o `COPY` no output direto.
+
 O Python continua adequado para orquestração, configuração, validação e organização das regras de migração. Porém, para volumes grandes, o gargalo pode deixar de ser a modelagem da migração e passar a ser a execução pesada: leitura em massa, transformação, escrita no destino, controle de transação, uso de memória e tempo total de carga.
 
 ### Objetivo
@@ -750,7 +752,7 @@ Para evoluir com segurança, a ordem sugerida é:
 8. Criar `ExecutionAdapter` para separar orquestração de execução pesada
 9. Adicionar logs estruturados, métricas e relatórios (primeira parte feita)
 10. Adicionar checkpoints por fase/tabela/batch (feito na geração e na aplicação, por tarefa)
-11. Implementar um executor `bulk-copy` antes de considerar outra linguagem
+11. Implementar um executor `bulk-copy` antes de considerar outra linguagem (carga com `COPY` no PostgreSQL feita)
 12. Introduzir paralelismo e streaming apenas depois de checkpoints e métricas (paralelismo entre tarefas da geração feito)
 13. Só depois considerar novos adapters concretos de origem/destino
 14. Implementar a interface gráfica usando o plano declarativo como contrato

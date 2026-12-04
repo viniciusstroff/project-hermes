@@ -270,16 +270,88 @@ class SkippedStatementTest(ApplierTestCase):
 
         self.assertIn("SELECT pg_catalog.setval('a_f_id_seq', 1)", connection.committed)
 
-    def test_copy_from_stdin_fails_the_application(self):
-        dump = 'COPY public.a (id) FROM stdin;\n1\n\\.\n'
-        connection = FakeConnection()
+    def test_binary_copy_fails_the_application(self):
+        self.assert_refused_copy('COPY public.a (id) FROM stdin WITH (FORMAT binary);')
 
-        report = self.apply(connection, files=files_with(copy=dump), mode=DRY_RUN)
+    def test_csv_copy_fails_the_application(self):
+        self.assert_refused_copy('COPY public.a FROM stdin CSV;')
+
+    def assert_refused_copy(self, header):
+        report = self.apply(FakeConnection(), files=files_with(copy=f'{header}\n1\n\\.\n'), mode=DRY_RUN)
 
         self.assertEqual(report.result, FAILED)
-        self.assertIn('COPY ... FROM stdin não é suportado', report.failure)
+        self.assertIn('só é aceito no formato texto', report.failure)
         self.assertIn(f'{COPY}, comando 1, linha 1', report.failure)
-        self.assertEqual(connection.log[-1], '<rollback>')
+
+
+COPY_LOAD = (
+    'INSERT INTO b VALUES (0);\n'
+    'COPY b (id, name) FROM stdin;\n'
+    '1\tum\n'
+    '2\tdois; \'$$ --\n'
+    '3\ttrês\n'
+    '\\.\n'
+    'INSERT INTO b VALUES (4);\n'
+)
+
+
+class CopyBlockTest(ApplierTestCase):
+    def test_block_is_applied_and_counted_by_row(self):
+        connection = FakeConnection()
+
+        report = self.apply(connection, files=files_with(load=COPY_LOAD))
+
+        self.assertEqual(report.result, COMMITTED)
+        self.assertIn('COPY b (id, name) FROM stdin', connection.log)
+        start = connection.committed.index('INSERT INTO b VALUES (0)')
+        self.assertEqual(connection.committed[start:start + 5], [
+            'INSERT INTO b VALUES (0)', 'COPY-ROW b: 1\tum', "COPY-ROW b: 2\tdois; '$$ --", 'COPY-ROW b: 3\ttrês',
+            'INSERT INTO b VALUES (4)',
+        ])
+        load = report.file_counters(LOAD)
+        self.assertEqual(load['executed'], 5)
+
+    def test_stop_names_the_line_of_the_failing_row(self):
+        connection = FakeConnection(failures={'3\ttrês': DUPLICATE})
+
+        report = self.apply(connection, files=files_with(load=COPY_LOAD))
+
+        self.assertEqual(report.result, FAILED)
+        self.assertIn(f'{LOAD}, comando 2, linha 5', report.failure)
+        errors = pathlib.Path(report.errors_path).read_text(encoding='utf-8')
+        self.assertIn('linha 5, código 23505', errors)
+        self.assertIn('3\ttrês', errors)
+
+    def test_continue_replays_the_block_row_by_row(self):
+        connection = FakeConnection(failures={'2\tdois': DUPLICATE})
+
+        report = self.apply(connection, files=files_with(load=COPY_LOAD), on_error=CONTINUE)
+
+        self.assertEqual(report.result, COMMITTED)
+        self.assertEqual(report.error_count, 1)
+        self.assertEqual(report.file_counters(LOAD)['executed'], 4)
+        self.assertEqual(
+            [sql for sql in connection.committed if sql.startswith('COPY-ROW')],
+            ['COPY-ROW b: 1\tum', 'COPY-ROW b: 3\ttrês'],
+        )
+        self.assertIn('linha 4, código 23505', pathlib.Path(report.errors_path).read_text(encoding='utf-8'))
+
+    def test_dry_run_rolls_the_block_back(self):
+        connection = FakeConnection()
+
+        report = self.apply(connection, files=files_with(load=COPY_LOAD), mode=DRY_RUN)
+
+        self.assertEqual(report.result, ROLLED_BACK)
+        self.assertEqual(connection.committed, [])
+        self.assertEqual(report.file_counters(LOAD)['executed'], 5)
+
+    def test_block_without_terminator(self):
+        connection = FakeConnection()
+
+        report = self.apply(connection, files=files_with(load='COPY b (id) FROM stdin;\n1\n2\n'))
+
+        self.assertEqual(report.result, FAILED)
+        self.assertIn('bloco de dados do COPY iniciado na linha 1', report.failure)
 
 
 class SessionStateTest(ApplierTestCase):

@@ -13,6 +13,7 @@ sys.modules.setdefault('psycopg2', psycopg2)
 sys.modules.setdefault('psycopg2.extras', psycopg2_extras)
 
 from core.adapters.postgres import PostgresTargetAdapter
+from core.application import ArtifactReadError
 from core.adapters.postgres_splitter import (
     META_COMMAND,
     SQL,
@@ -257,6 +258,54 @@ class StandardConformingStringsTest(unittest.TestCase):
         ]
 
         self.assertEqual(statements[-1], "SELECT 'c\\'")
+
+
+class CopyBlockTest(unittest.TestCase):
+    def test_data_is_not_read_lexically(self):
+        sql = (
+            'COPY t (a, b) FROM stdin;\n'
+            "1\tum; 'aberto\n"
+            '2\t$$ -- /* nada\n'
+            '\\.\n'
+            'SELECT 2;\n'
+        )
+
+        statements = split(sql)
+
+        self.assertEqual(statements[0], Statement(
+            SQL, 'COPY t (a, b) FROM stdin', 1, data=("1\tum; 'aberto\n", '2\t$$ -- /* nada\n'), data_line=2,
+        ))
+        self.assertEqual(statements[1], Statement(SQL, 'SELECT 2', 5))
+
+    def test_terminator_with_crlf_and_header_on_several_lines(self):
+        sql = 'COPY t\r\n  (a)\r\n  FROM STDIN;\r\n1\r\n\\.\r\nSELECT 1;\r\n'
+
+        statements = split(sql)
+
+        self.assertEqual(statements[0].data, ('1\r\n',))
+        self.assertEqual(statements[0].data_line, 4)
+        self.assertEqual(statements[1].text, 'SELECT 1')
+
+    def test_empty_block(self):
+        statements = split('COPY t (a) FROM stdin;\n\\.\n')
+
+        self.assertEqual(statements[0].data, ())
+
+    def test_block_without_terminator(self):
+        with self.assertRaises(UnterminatedLiteralError) as raised:
+            split('SELECT 1;\nCOPY t (a) FROM stdin;\n1\n')
+
+        self.assertEqual(raised.exception.line, 2)
+        self.assertIn('bloco de dados do COPY', str(raised.exception))
+
+    def test_text_after_the_semicolon_is_refused(self):
+        with self.assertRaises(ArtifactReadError) as raised:
+            split('COPY t (a) FROM stdin; SELECT 1;\n1\n\\.\n')
+
+        self.assertIn('linha 1', str(raised.exception))
+
+    def test_copy_to_stdout_is_a_plain_statement(self):
+        self.assertEqual(split('COPY t TO stdout;\nSELECT 1;\n')[0], Statement(SQL, 'COPY t TO stdout', 1))
 
 
 class CommentTest(unittest.TestCase):

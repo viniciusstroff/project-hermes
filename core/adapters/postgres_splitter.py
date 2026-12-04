@@ -17,7 +17,10 @@ next one:
 - ``_InStatement``: inside a statement, looking for the semicolon;
 - one ``_Literal`` subclass for each kind of text where a semicolon does
   not end the statement (strings, quoted identifiers, dollar quotes and
-  block comments).
+  block comments);
+- ``_AfterCopy``: the rest of the line of a ``COPY ... FROM stdin``, which
+  must be blank. The lines after it, up to ``\\.``, are data and are not
+  read lexically: the statement comes out with them.
 """
 
 import re
@@ -38,12 +41,16 @@ class Statement:
     ``kind`` is ``SQL`` for statements meant for the server and
     ``META_COMMAND`` for psql backslash commands. ``text`` has no leading
     comments, no trailing whitespace and no final semicolon. ``line`` is the
-    1-based line where the statement starts.
+    1-based line where the statement starts. A ``COPY ... FROM stdin`` has
+    its data lines in ``data``, with their line endings and without the
+    ``\\.`` terminator, the first of them on ``data_line``.
     """
 
     kind: str
     text: str
     line: int
+    data: tuple = None
+    data_line: int = None
 
 
 class UnterminatedLiteralError(ArtifactReadError):
@@ -88,6 +95,8 @@ _SCS_SETTING = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 _TRUE_VALUES = {'on', 'true', 'yes', '1'}
+COPY_FROM_STDIN = re.compile(r'COPY\b.*\bFROM\s+STDIN\b', re.IGNORECASE | re.DOTALL)
+END_OF_COPY_DATA = '\\.'
 
 
 def split_sql_file(path: str, standard_conforming_strings: bool = True) -> Iterator[Statement]:
@@ -292,8 +301,21 @@ _LITERALS = {
     'comment': _BlockComment,
 }
 
+class _AfterCopy(_State):
+    """The rest of the line of a COPY ... FROM stdin: the data start on the next line."""
+
+    def scan(self, splitter, line, pos, lineno):
+        if line[pos:].strip():
+            raise ArtifactReadError(
+                f'{splitter.source}: linha {lineno}: texto depois do COPY ... FROM stdin na mesma linha; '
+                'os dados começam na linha seguinte'
+            )
+        return len(line)
+
+
 _GAP = _Gap()
 _IN_STATEMENT = _InStatement()
+_AFTER_COPY = _AfterCopy()
 
 
 def _open_literal(token: str, opener: str, lineno: int, standard_conforming_strings: bool) -> _Literal:
@@ -349,16 +371,41 @@ class _StatementSplitter:
         self._state = _GAP
         self._statement = _StatementBuffer()
         self._ready = []
+        # A COPY ... FROM stdin waiting for its data: (text, line), and its data lines once they start.
+        self._copy = None
+        self._copy_data = None
+        self._copy_data_line = None
+
+    @property
+    def source(self) -> str:
+        return self._source
 
     def feed(self, line: str, lineno: int) -> list[Statement]:
+        if self._copy_data is not None:
+            return self._feed_copy_data(line, lineno)
         pos = 0
         size = len(line)
         while pos < size:
             pos = self._state.scan(self, line, pos, lineno)
         self._statement.end_line(line)
+        if self._copy is not None:
+            self._copy_data = []
+            self._copy_data_line = lineno + 1
+            self._state = _GAP
+        return self._take_ready()
+
+    def _feed_copy_data(self, line: str, lineno: int) -> list[Statement]:
+        if line.rstrip('\r\n') != END_OF_COPY_DATA:
+            self._copy_data.append(line)
+            return []
+        text, start = self._copy
+        self.emit(Statement(SQL, text, start, data=tuple(self._copy_data), data_line=self._copy_data_line))
+        self._copy = self._copy_data = self._copy_data_line = None
         return self._take_ready()
 
     def finish(self) -> list[Statement]:
+        if self._copy is not None:
+            raise UnterminatedLiteralError(self._source, self._copy[1], 'bloco de dados do COPY')
         if isinstance(self._state, _Literal):
             raise UnterminatedLiteralError(self._source, self._state.line, self._state.description)
         if self._statement.active:
@@ -383,6 +430,11 @@ class _StatementSplitter:
     def end_statement(self, line: str = '', end: int = 0):
         text = self._statement.close(line, end)
         self._state = _GAP
+        if text and COPY_FROM_STDIN.match(text):
+            # Held until its data end: the statement comes out with them.
+            self._copy = (text, self._statement.start_line)
+            self._state = _AFTER_COPY
+            return
         if text:
             self.standard_conforming_strings = standard_conforming_strings_after(
                 text,

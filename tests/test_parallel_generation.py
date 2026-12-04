@@ -61,6 +61,7 @@ from core.strategies import Copy, Transform
 from core.table_migration import TableMigration
 from core.tasks import TaskDeclarationError, declared_tasks, task
 from tests.apply_fakes import FakeConnection
+from tests.catalog_fakes import copy_target
 from tests.source_fakes import FakeSqlSource
 
 TARGET = PostgresTargetAdapter()
@@ -95,7 +96,7 @@ class FakeTables(FakeSqlSource):
         return len(TABLES[self._table(sql)])
 
 
-def build_context(tmpdir, workers=1, mode=THREAD, output=None, delays=None):
+def build_context(tmpdir, workers=1, mode=THREAD, output=None, delays=None, target=None):
     clientdir = os.path.join(tmpdir, 'Acme')
     os.makedirs(clientdir, exist_ok=True)
     artifacts = ArtifactManager(clientdir, timestamp=f'{workers}-{mode}-{time.monotonic_ns()}')
@@ -106,9 +107,10 @@ def build_context(tmpdir, workers=1, mode=THREAD, output=None, delays=None):
     logger.metrics = metrics
     parallel = ParallelSettings(workers, mode)
     metrics.parallel = parallel.describe()
+    target = target or TARGET
     context = MigrationContext(
-        clientdir=clientdir, config={}, artifacts=artifacts, sources={'v1': FakeTables(delays)}, target=TARGET,
-        output=output(artifacts) if output else FileOutput(artifacts, TARGET), logger=logger, progress=progress,
+        clientdir=clientdir, config={}, artifacts=artifacts, sources={'v1': FakeTables(delays)}, target=target,
+        output=output(artifacts) if output else FileOutput(artifacts, target), logger=logger, progress=progress,
         metrics=metrics, source_configs={'v1': SimpleNamespace(adapter='postgres', name='v1')}, parallel=parallel,
     )
     context.open_phase('setup')
@@ -177,6 +179,41 @@ class GenerationRun:
     def log(self):
         with open(self.artifacts.log_path('migration.log'), encoding='utf-8') as log_file:
             return log_file.read()
+
+
+class CopyLoadTest(unittest.TestCase):
+    def assert_same_bytes(self, migration_class=Escola):
+        sequential = GenerationRun(self, migration_class, target=copy_target())
+        modes = [THREAD, PROCESS] if ON_LINUX else [THREAD]
+        for mode in modes:
+            parallel = GenerationRun(self, migration_class, workers=4, mode=mode, target=copy_target())
+            with self.subTest(mode=mode):
+                self.assertEqual(parallel.manifest()['status'], 'success', parallel.manifest().get('error'))
+                for phase in ('copy_compatible_entities', 'load_transformed_data'):
+                    self.assertEqual(parallel.phase(phase), sequential.phase(phase), phase)
+        return sequential
+
+    def test_parallel_copy_blocks_have_the_sequential_bytes(self):
+        sequential = self.assert_same_bytes()
+
+        load = sequential.phase('load_transformed_data').decode('utf-8')
+        self.assertIn('COPY students (id, name, notes) FROM stdin;\n1\tAluno 1 d\'Ávila\tlinha 1\\r\\nlinha 2\n', load)
+        self.assertEqual(load.count('COPY enrollments'), 1)
+        self.assertEqual(sequential.manifest()['output'], {'type': 'file', 'format': 'sql', 'load': 'copy'})
+
+    def test_two_tasks_in_a_row_on_the_same_table_keep_their_own_blocks(self):
+        class DuasTarefas(BaseMigration):
+            @task('primeiros')
+            def insert_first(self):
+                table('tb_curso', 'courses', [Copy('id'), Copy('name')]).run(self.context.source('v1'))
+
+            @task('segundos')
+            def insert_second(self):
+                table('tb_curso', 'courses', [Copy('id'), Copy('name')]).run(self.context.source('v1'))
+
+        sequential = self.assert_same_bytes(DuasTarefas)
+
+        self.assertEqual(sequential.phase('load_transformed_data').decode('utf-8').count('COPY courses'), 2)
 
 
 class TaskDeclarationTest(unittest.TestCase):

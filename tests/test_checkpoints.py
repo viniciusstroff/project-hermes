@@ -54,6 +54,7 @@ from core.queries import SourceQuery
 from core.strategies import Copy, Transform
 from core.table_migration import TableMigration
 from core.tasks import task
+from tests.catalog_fakes import CatalogConnection
 from tests.source_fakes import FakeSqlSource
 
 TABLES = {
@@ -145,7 +146,11 @@ class Escola(BaseMigration):
 
 
 def connect(config, role):
-    return FakeTables() if role == 'source' else PostgresTargetAdapter()
+    if role == 'source':
+        return FakeTables()
+    load = config.get('load') or 'insert'
+    # The COPY load reads the column types of the target when its reads close.
+    return PostgresTargetAdapter(connection=CatalogConnection() if load == 'copy' else None, load=load)
 
 
 class CheckpointTestCase(unittest.TestCase):
@@ -156,11 +161,11 @@ class CheckpointTestCase(unittest.TestCase):
         Escola.RAN = []
         Escola.INITIAL_COMMENT = 'LIMPEZA'
 
-    def clientdir(self, name='Acme'):
+    def clientdir(self, name='Acme', load=None):
         path = os.path.join(self._tmpdir.name, name)
         os.makedirs(path, exist_ok=True)
         with open(os.path.join(path, '.env'), 'w', encoding='utf-8') as env_file:
-            env_file.write(ENV)
+            env_file.write(ENV + (f'\nTARGET_LOAD={load}\n' if load else ''))
         return path
 
     def generate(self, clientdir, resume=None, workers=1, debug=None):
@@ -289,6 +294,37 @@ class ResumeTest(CheckpointTestCase):
         self.assertEqual(checkpoint['status'], 'failed')
         self.assertEqual([mark['name'] for mark in checkpoint['phases']['load_transformed_data']['marks']],
                          ['courses', 'students'])
+
+
+class CopyLoadResumeTest(CheckpointTestCase):
+    def test_resume_with_copy_blocks_matches_a_clean_run(self):
+        clean = self.phases(self.generate(self.clientdir('Limpa', load='copy')))
+        self.assertIn(b'COPY students (id, name, notes) FROM stdin;', clean['03_load_transformed_data.sql'])
+
+        for workers in (1, 3):
+            with self.subTest(workers=workers):
+                Escola.FAIL = {'teachers'}
+                failed = self.generate(self.clientdir(f'Falha{workers}', load='copy'), workers=workers)
+                Escola.FAIL = set()
+                self.assertEqual(self.manifest(failed)['status'], 'failed')
+
+                resumed = self.generate(self.clientdir(f'Falha{workers}', load='copy'),
+                                        resume=ResumeSettings(failed.timestamp), workers=workers)
+
+                self.assertEqual(self.manifest(resumed)['status'], 'success')
+                if workers == 1:
+                    # With more workers, students may still run when teachers fails, and run again on resume.
+                    self.assertNotIn('students', Escola.RAN)
+                self.assertEqual(self.phases(resumed), clean)
+
+    def test_resume_with_another_load_is_refused(self):
+        failed = self.failed_run({'teachers'})
+
+        resumed = self.generate(self.clientdir(load='copy'), resume=ResumeSettings(failed.timestamp))
+
+        manifest = self.manifest(resumed)
+        self.assertEqual(manifest['status'], 'failed')
+        self.assertIn('output', manifest['error'])
 
 
 class RefusalTest(CheckpointTestCase):

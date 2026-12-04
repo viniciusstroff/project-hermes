@@ -38,7 +38,7 @@ Copie de um Acme existente e ajuste:
 cp Acme/.env.example NomeAcme/.env
 ```
 
-Cada conexão tem nome e adapter. Uma origem é um grupo `SOURCE_<NOME>_*` com `SOURCE_<NOME>_ADAPTER`. O nome em minúsculas é o que a migração pede em `self.context.source('<nome>')`. O destino é `TARGET_ADAPTER` com as chaves `TARGET_*`. Os adapters `postgres` e `firebird` exigem `HOST`, `NAME` e `USER`.
+Cada conexão tem nome e adapter. Uma origem é um grupo `SOURCE_<NOME>_*` com `SOURCE_<NOME>_ADAPTER`. O nome em minúsculas é o que a migração pede em `self.context.source('<nome>')`. O destino é `TARGET_ADAPTER` com as chaves `TARGET_*`. Os adapters `postgres` e `firebird` exigem `HOST`, `NAME` e `USER`. No PostgreSQL, `TARGET_LOAD=copy` troca os inserts seguidos na mesma tabela por blocos `COPY` (ver [execucao.md](execucao.md#carga-com-copy-no-postgresql)).
 
 ```dotenv
 # Origem v1: base legada PostgreSQL

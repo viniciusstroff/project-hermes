@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from dataclasses import astuple
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # Mesmos stubs dos outros testes: o primeiro módulo importado na descoberta
 # define o stub de todos, então ele precisa servir para todos.
@@ -54,6 +54,7 @@ from core.application import (
 )
 from core.apply import APPLY, CONTINUE, DRY_RUN, STOP, ArtifactApplier, CommitFailedError, StatementFailedError
 from core.artifacts import ArtifactManager
+from core.connections import ConnectionConfigError
 from core.context import (
     DIRECT_OUTPUT,
     FILE_OUTPUT,
@@ -621,6 +622,19 @@ class OutputSelectionTest(unittest.TestCase):
                     context = DefaultMigrationContextFactory.from_clientdir(self.clientdir)
         self.addCleanup(context.close)
         return context, openers
+
+    def test_copy_load_is_refused_with_direct_and_hybrid_before_connecting(self):
+        with open(os.path.join(self.clientdir, '.env'), 'a', encoding='utf-8') as env_file:
+            env_file.write('\nTARGET_LOAD=copy\n')
+
+        for output in (DIRECT_OUTPUT, HYBRID_OUTPUT):
+            connect = Mock()
+            with self.subTest(output=output), patch('core.context.connect_adapter', connect), \
+                 redirect_stdout(io.StringIO()), output_settings(OutputSettings(output, APPLY)), \
+                 self.assertRaises(ConnectionConfigError) as raised:
+                DefaultMigrationContextFactory.from_clientdir(self.clientdir)
+            self.assertIn(f'TARGET_LOAD=copy não combina com --output {output}', str(raised.exception))
+            connect.assert_not_called()
 
     def test_default_is_the_file_output(self):
         context, openers = self.build()

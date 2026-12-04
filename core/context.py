@@ -7,6 +7,7 @@ from typing import Any
 from dotenv import dotenv_values
 
 from core.adapters.registry import connect_adapter
+from core.adapters.target_adapter import INSERT_LOAD
 from core.apply.cli import session_opener, target_label
 from core.artifacts import ArtifactManager
 from core.checkpoint import Checkpoint, CheckpointedFileOutput, CheckpointError, check_resumable, current_resume
@@ -288,6 +289,7 @@ class DefaultMigrationContextFactory:
         output = None
         try:
             source_configs, target_config = parse_connections(config)
+            _check_load(output_settings, target_config)
             parallel = _PARALLEL_SETTINGS.get()
             # Before any connection: the process mode is refused where fork is not safe.
             parallel.check([source.adapter for source in source_configs.values()] + [target_config.adapter])
@@ -368,6 +370,17 @@ def _build_output(settings: OutputSettings, artifacts, target, target_config, lo
         return direct
     # The file first: it keeps the operation that failed on the target.
     return MirrorOutput(FileOutput(artifacts, target), direct)
+
+
+def _check_load(settings: OutputSettings, target_config):
+    """The direct and hybrid outputs run each command before write() returns: no COPY blocks there."""
+
+    load = (target_config.get('load') or INSERT_LOAD).strip().lower()
+    if settings.output != FILE_OUTPUT and load != INSERT_LOAD:
+        raise ConnectionConfigError(
+            f'TARGET_LOAD={load} não combina com --output {settings.output}: o output direto executa cada '
+            'comando antes de o write() voltar e não agrupa linhas. Use --output file ou TARGET_LOAD=insert.'
+        )
 
 
 def _check_native_copies(source_configs, sources, target):

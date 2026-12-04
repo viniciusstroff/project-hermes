@@ -205,7 +205,7 @@ class BaseMigrationArtifactsTest(unittest.TestCase):
 
             self.assertEqual(manifest['status'], 'success')
             self.assertFalse(manifest['debug']['enabled'])
-            self.assertEqual(manifest['output'], {'type': 'file', 'format': 'sql'})
+            self.assertEqual(manifest['output'], {'type': 'file', 'format': 'sql', 'load': 'insert'})
             self.assertEqual(
                 [artifact['path'] for artifact in manifest['artifacts']],
                 ['comandos/00_setup.sql', 'comandos/01_prepare_target.sql', 'comandos/02_copy_compatible_entities.sql',

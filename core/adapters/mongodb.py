@@ -23,6 +23,7 @@ import uuid
 from core.adapters.ownership import check_owner, claim
 from core.application import Capabilities, Command, DeferredCommandError, ProgressRecord, TargetProgress
 from core.artifacts import ArtifactFormat
+from core.adapters.target_adapter import INSERT_LOAD, target_load
 from core.connections import ConnectionConfigError
 from core.operations import (
     Clear,
@@ -267,6 +268,9 @@ class MongoTargetAdapter:
     capabilities = Capabilities(transactions=True, savepoints=False, suspend_constraints=False, progress=True)
     required_parameters = REQUIRED_PARAMETERS
     supported_versions = SUPPORTED_VERSIONS
+    # The session already batches consecutive inserts into insert_many.
+    load_modes = (INSERT_LOAD,)
+    load = INSERT_LOAD
 
     def __init__(self, database=None, client=None, server_version=None):
         self.database = database
@@ -276,6 +280,7 @@ class MongoTargetAdapter:
 
     @classmethod
     def connect(cls, config):
+        target_load(config, NAME, cls.load_modes, reason=', porque a sessão dele já agrupa os inserts em insert_many')
         client, database, version = _connect(config, 'target')
         return cls(database, client, version)
 
@@ -437,6 +442,10 @@ class MongoSession:
         # Anything else runs after the inserts that came before it.
         self.flush()
         self._run(payload)
+
+    def parts(self, command: Command) -> list:
+        # Each line of a .jsonl is one operation already.
+        return [command]
 
     def flush(self):
         if not self._batch:
