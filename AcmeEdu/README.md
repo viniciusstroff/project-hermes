@@ -177,3 +177,15 @@ O script apaga o schema `hermes` da V2, gera a AcmeEdu e aplica com o commit `si
 - uma aplicação terminada não é retomada.
 
 A pasta criada sai quando tudo passa; com `--manter`, fica. Nas três últimas rodadas, as 18 verificações passaram. O tempo de cada aplicação, medido de fora com o arranque do Python, foi de 2,4 s, 11,9 s e 11,6 s com `single` e de 4,6 s, 10,9 s e 19,6 s com `--commit task`. A variação entre rodadas é maior que a diferença entre os modos, então a AcmeEdu não mede o custo dos trechos: a leitura a mais para o sha256 e um `COMMIT` com `fsync` por trecho precisam ser medidos num cliente grande.
+
+## Carga com COPY
+
+O `medir_carga.py` gera e aplica a AcmeEdu com `TARGET_LOAD=insert` e com `TARGET_LOAD=copy`, em várias rodadas, e confere que as duas chegam ao mesmo destino:
+
+```bash
+docker exec project-hermes python3 AcmeEdu/medir_carga.py --rodadas 6 --minimos 3
+```
+
+O `TARGET_LOAD` só é lido do `.env`, então o script acrescenta a chave ao `AcmeEdu/.env` durante cada geração e devolve o arquivo original no fim, mesmo numa falha. Depois de cada aplicação, ele compara a foto da V2 do `provar_aplicacao.py` com a da primeira aplicação com `insert`, lê no `relatorio.json` a duração da fase `03` e os comandos executados, e roda o `conferir.py` no fim.
+
+Na última rodada, com a máquina carregada (load average entre 15 e 19), a fase `03` levou 5,9 s de mediana com `insert` (de 5,3 s a 6,5 s) e 3,1 s com `copy` (de 2,8 s a 3,6 s). O `03` caiu de 10.831 `INSERT` e 1,56 MB para 4.657 `INSERT` e 9 blocos `COPY`, com 0,84 MB. Destino, contadores e `conferir.py` saíram iguais nos dois modos. Quase todo o ganho vem de `enrollments`, que tem 6.000 linhas seguidas: o `MultiTargetMigration` de alunos e professores intercala tabelas linha a linha e deixa 4.645 inserts de uma linha só. Com mínimo de 3 ou de 5 linhas por bloco o arquivo sai igual.

@@ -277,7 +277,7 @@ As regras abaixo ficam na sessão do adapter PostgreSQL (`core/adapters/postgres
 - `BEGIN`, `COMMIT` e os outros comandos de controle de transação, que o `pg_dump` grava em volta de large objects;
 - no dry run, os `SELECT ... setval(...)`, porque o `ROLLBACK` não desfaz uma sequence.
 
-Cada comando pulado aparece contado no relatório. Um `COPY ... FROM stdin` encerra a aplicação com erro, porque os dados viriam no formato do `psql`. O dump atual usa `--column-inserts` e não gera `COPY`.
+Cada comando pulado aparece contado no relatório. Um `COPY ... FROM stdin` em formato texto é aplicado com as linhas de dados que vêm depois dele, até `\.`; em formato binário ou CSV, ele encerra a aplicação com erro. Ver [Carga com COPY no PostgreSQL](#carga-com-copy-no-postgresql).
 
 Depois de cada arquivo a sessão PostgreSQL executa `RESET ALL`. Assim o `search_path` vazio que o `pg_dump` configura não chega ao `03` nem ao `04`, como acontecia quando cada arquivo rodava numa sessão de `psql`.
 
@@ -295,7 +295,7 @@ runs/Acme/20261124-153000/aplicacoes/
     erros.txt
 ```
 
-O `relatorio.json` traz o nome da aplicação (`<cliente>/<execução>/<pasta>`), modo, política de erro, unidade de commit, adapter e destino sem senha, início, fim, resultado (`committed`, `rolled_back`, `failed` ou `partial`) e o motivo da falha. Por arquivo, traz comandos executados, comandos com erro, comandos pulados por motivo e duração. Numa aplicação por trechos, traz também os trechos (total, confirmados e o último), as tentativas e as notas, como o motivo de um artefato virar um trecho só.
+O `relatorio.json` traz o nome da aplicação (`<cliente>/<execução>/<pasta>`), modo, política de erro, unidade de commit, adapter e destino sem senha, início, fim, resultado (`committed`, `rolled_back`, `failed` ou `partial`) e o motivo da falha. Por arquivo, traz linhas executadas, comandos com erro, comandos pulados por motivo e duração. `executed` conta um por comando e um por linha de dados de um bloco `COPY`, então a mesma execução dá os mesmos números com `TARGET_LOAD=insert` e com `copy`. Numa aplicação por trechos, traz também os trechos (total, confirmados e o último), as tentativas e as notas, como o motivo de um artefato virar um trecho só.
 
 O `erros.txt` tem um bloco por comando que falhou, com arquivo, número do comando, linha inicial, código do erro dado pelo adapter (o `SQLSTATE` no PostgreSQL), mensagem e o comando truncado em 500 caracteres. Ele é gravado à medida que os erros acontecem, então dá para acompanhar uma carga longa:
 
@@ -328,6 +328,39 @@ Um dry run com erros termina com código 0. Confira a linha `Comandos com erro` 
 - Num `apply` que falha, os `setval` que já rodaram continuam valendo, porque sequences não voltam no `ROLLBACK`. As tabelas voltam ao estado anterior e a próxima carga ajusta as sequences de novo.
 - No dry run, o `nextval` dos defaults de coluna avança as sequences. A carga real corrige isso pelos `setval` do `04` e também pelos do `pg_dump` quando a cópia nativa está ligada.
 - Um erro perto do fim descarta a carga inteira. Em cargas longas, rode o dry run antes, de preferência numa cópia do destino, ou aplique por trechos.
+
+## Carga com COPY no PostgreSQL
+
+Com `TARGET_LOAD=copy` no `.env` do cliente, a geração junta inserts seguidos na mesma tabela e nas mesmas colunas num bloco `COPY ... FROM stdin`, e a aplicação carrega o bloco pelo protocolo `COPY` do PostgreSQL, em vez de um comando por linha. O padrão é `TARGET_LOAD=insert`.
+
+```text
+COPY enrollments (id, student_id, class_id, enrolled_at) FROM stdin;
+1	17	3	2024-02-05
+2	18	3	\N
+\.
+```
+
+- O bloco começa a partir de 3 linhas seguidas e tem no máximo 1000. Sequências mais curtas saem como `INSERT`.
+- Ele fecha na troca de tabela ou de colunas, em qualquer operação que não seja um insert simples (comentário, limpeza, `Native`, insert com `SqlLiteral`) e no fim de cada tarefa e de cada fase. Por isso as gerações em sequência e em paralelo saem com os mesmos bytes, e a retomada da geração continua funcionando.
+- Os campos vêm em formato texto, separados por tab, com `\N` para nulo e `\\`, `\n`, `\r` e `\t` escapados. O arquivo continua aplicável por `psql -f`.
+
+O `COPY` lê cada valor pela função de entrada do tipo da coluna, e o `INSERT` usa cast de atribuição. Para texto, data, hora, uuid e nulo os dois dão o mesmo resultado. Para número, booleano e binário, nem sempre: `1.5` numa coluna `integer` é arredondado pelo `INSERT` e recusado pelo `COPY`; `1` numa coluna `boolean` é recusado pelo `INSERT` e aceito pelo `COPY`. Para garantir o mesmo destino nos dois modos, a geração com `copy` lê os tipos das colunas do destino e falha quando o valor seria lido de outro jeito, com a tabela, a coluna e o tipo na mensagem:
+
+```text
+students.status_id (Decimal): the COPY load would read a Decimal into a int4 column differently from the INSERT literal; convert the value in the migration or use TARGET_LOAD=insert
+```
+
+A saída é converter o valor na migração (um `Transform` que entregue `int`, por exemplo) ou voltar para `TARGET_LOAD=insert`.
+
+Na aplicação, um erro numa linha do bloco aponta a linha do artefato quando o servidor informa a linha no `CONTEXT` (`COPY enrollments, line 3`). Sem essa informação, o erro aponta o comando `COPY`. Com `--on-error continue`, o bloco que falha é refeito linha a linha, cada uma com o seu savepoint, e só as linhas com erro ficam de fora.
+
+Cuidados:
+
+- `TARGET_LOAD=copy` só vale com `--output file`. O output direto e o híbrido recusam, porque executam cada comando antes de o `write()` voltar. O MongoDB também recusa, porque a sessão dele já agrupa os inserts em `insert_many`.
+- O `COPY` não dispara regras (`CREATE RULE`) de `INSERT`. Triggers continuam disparando, ou ficam suspensas, como no `INSERT`.
+- Trocar o `TARGET_LOAD` entre uma geração que falhou e a retomada é recusado: o modo de carga faz parte da impressão digital.
+- O ganho depende de quantos inserts seguidos vão para a mesma tabela. Uma migração que grava em várias tabelas por linha da origem, como o `MultiTargetMigration` de alunos da AcmeEdu, forma blocos curtos.
+- O `pg_dump` da cópia nativa continua com `--column-inserts`.
 
 ## Aplicando por trechos
 

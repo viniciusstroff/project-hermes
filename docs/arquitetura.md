@@ -197,7 +197,30 @@ tratar a execução como não confirmada, o que para um output de banco signific
 
 O `describe()` devolve um dicionário que o manifesto grava na chave `output`.
 Com o contexto padrão e destino PostgreSQL o valor é
-`{"type": "file", "format": "sql"}`.
+`{"type": "file", "format": "sql", "load": "insert"}`.
+
+O `FileOutput` não chama o `render()` do adapter direto. Ele cria um
+renderizador por output com `renderer_for(target)`
+(`core/adapters/target_adapter.py`): o do adapter, quando ele tem um, ou um
+invólucro do `render()`. O renderizador tem `feed(operation)`, que pode reter
+comandos, e `close()`, que entrega o que está retido. O `flush()` do output
+chama `close()`; um buffer cheio só grava o que está pronto. O
+`CheckpointedFileOutput` faz o hash, ou a comparação do modo de pulo, sobre o
+texto que o renderizador entrega, e fecha o renderizador antes de conferir a
+posição de uma tarefa confirmada. Sem checkpoint, o `_run_inline` de
+`core/parallel.py` chama `end_block()` antes e depois de cada tarefa. Assim um
+bloco nunca atravessa uma tarefa, como já não atravessa no segmento de uma
+geração paralela.
+
+Com `TARGET_LOAD=copy`, o renderizador do PostgreSQL é o `CopyRenderer`
+(`core/adapters/postgres_copy.py`). Ele serializa cada linha quando a operação
+chega, pelo `copy_value()` do dialeto, então um valor inválido falha no
+`write()` da operação culpada. Retém as primeiras linhas de uma sequência até
+`COPY_MIN_ROWS`, abre o bloco e o fecha em `COPY_BLOCK_ROWS` linhas, na troca de
+entidade ou de colunas, em qualquer operação que não seja um insert simples e em
+`close()`. O `copy_value()` recebe o tipo base da coluna, lido do catálogo no
+`close_reads()`, e recusa as combinações em que o `COPY` leria o valor de outro
+jeito que o literal do `INSERT`.
 
 A implementação padrão é `FileOutput`, em `core/outputs/file.py`. Ela recebe o
 adapter de destino, pede os comandos de cada operação (`render()`) e grava no
@@ -284,6 +307,15 @@ O que é do PostgreSQL fica no adapter: `core/adapters/postgres_splitter.py`
 separa os `.sql` em comandos e `core/adapters/postgres_session.py` tem as
 regras de comandos pulados, o `RESET ALL`, o `standard_conforming_strings`
 lido do servidor, os savepoints e o `SQLSTATE` como código de erro.
+
+Um `COPY ... FROM stdin` sai do separador com as linhas de dados que vêm
+depois dele, até `\.`, sem leitura léxica delas. A sessão monta um `Command`
+com os dados no `payload` e `count` igual ao número de linhas, e o executa com
+`copy_expert`. Quando o `CONTEXT` do erro traz a linha do bloco, a sessão
+levanta `CommandPartError` com aquela linha como comando próprio, e o relatório
+aponta a linha do artefato. `session.parts(command)` devolve o bloco como
+blocos de uma linha, que a `ContinuePolicy` usa para refazer um lote que
+falhou. As políticas contam linhas em `executed`.
 
 O adapter MongoDB (`core/adapters/mongodb.py`) tem a própria sessão. Ela lê os
 `.jsonl` linha a linha (`Command.payload` guarda a operação já lida), declara
