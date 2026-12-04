@@ -184,6 +184,7 @@ class FakeConnection:
 
     def commit(self):
         self.log.append('<commit>')
+        self.params.append(None)
         if self.commit_error:
             self._undo_settings()
             self._end_transaction()
@@ -196,6 +197,7 @@ class FakeConnection:
 
     def rollback(self):
         self.log.append('<rollback>')
+        self.params.append(None)
         self._undo_settings()
         self._end_transaction()
 

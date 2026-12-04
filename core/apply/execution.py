@@ -31,6 +31,8 @@ COMMIT_UNITS = (SINGLE, PHASE, TASK)
 COMMITTED = 'committed'
 ROLLED_BACK = 'rolled_back'
 FAILED = 'failed'
+# A failure after committed pieces: they stay on the target, the piece in progress was rolled back.
+PARTIAL = 'partial'
 
 DEFAULT_BATCH_SIZE = 1000
 
@@ -38,6 +40,7 @@ RESULT_MESSAGES = {
     COMMITTED: 'COMMIT executado, carga gravada no destino',
     ROLLED_BACK: 'ROLLBACK executado, destino sem alterações',
     FAILED: 'ROLLBACK executado, nada da carga foi gravado',
+    PARTIAL: 'ROLLBACK do trecho em andamento; os trechos confirmados continuam no destino',
 }
 
 

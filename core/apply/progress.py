@@ -1,0 +1,376 @@
+"""Progress of an application by pieces: fingerprint, mirror, incomplete applications and commits.
+
+The progress of each piece goes to the target, inside the transaction of
+the piece, through the session of the target adapter. The target is the
+source of truth: a record written anywhere else would leave a window between
+two commits, where a crash makes a resume apply a piece twice or skip it.
+``progresso.json`` in the application folder is a readable mirror, written
+after each commit, that may be one piece behind the target.
+"""
+
+import datetime
+import json
+import os
+from dataclasses import asdict, dataclass, field
+
+from core.application import ProgressRecord
+from core.apply.execution import COMMITTED, ApplicationError, CommitFailedError, SINGLE
+
+try:
+    import fcntl
+except ImportError:  # Windows: no lock.
+    fcntl = None
+
+PROGRESS_FILE = 'progresso.json'
+LOCK_FILE = 'progresso.lock'
+
+FINGERPRINT_LABELS = {
+    'run': 'execução',
+    'adapter': 'adapter de destino',
+    'artifacts': 'artefatos',
+    'plan': 'plano de trechos',
+    'commit': 'unidade de commit',
+    'on_error': 'política de erro',
+}
+
+
+class ApplicationResumeError(Exception):
+    """A resume refused before connecting to the target."""
+
+
+class ProgressConflictError(ApplicationError):
+    """A resume refused after reading the target, before any command of the artifacts."""
+
+
+class IncompleteApplicationError(ApplicationError):
+    """The target holds an application that committed pieces and did not finish."""
+
+
+# ---------------------------------------------------------------------------
+# Identity and fingerprint
+# ---------------------------------------------------------------------------
+
+
+def run_id(run_dir: str) -> str:
+    """``<client>/<run>``, from the layout ``runs/<client>/<run>``."""
+
+    run_dir = os.path.abspath(run_dir)
+    return f'{os.path.basename(os.path.dirname(run_dir))}/{os.path.basename(run_dir)}'
+
+
+def application_id(run_dir: str, application_dir: str) -> str:
+    """``<client>/<run>/<application folder>``, the name of an application on the target."""
+
+    return f'{run_id(run_dir)}/{os.path.basename(os.path.abspath(application_dir))}'
+
+
+def compute_fingerprint(run, plan, commit: str, on_error: str) -> dict:
+    """What, if it changed, would make a resume apply something other than the first attempt."""
+
+    return {
+        'run': run_id(run.run_dir),
+        'adapter': run.target_adapter,
+        'artifacts': {name: dict(digest) for name, digest in sorted(plan.digests.items())},
+        'plan': plan.sha256(),
+        'commit': commit,
+        'on_error': on_error,
+    }
+
+
+def fingerprint_differences(stored: dict, current: dict) -> list:
+    """Labels of what changed between two fingerprints, naming the artifacts that changed."""
+
+    changes = []
+    for key, label in FINGERPRINT_LABELS.items():
+        before, after = stored.get(key), current.get(key)
+        if before == after:
+            continue
+        if key == 'artifacts' and isinstance(before, dict) and isinstance(after, dict):
+            names = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+            changes.append(f"{label} ({', '.join(names)})")
+        elif key in ('commit', 'on_error'):
+            changes.append(f'{label} ({before} na primeira tentativa, {after} agora)')
+        else:
+            changes.append(label)
+    return changes
+
+
+# ---------------------------------------------------------------------------
+# Incomplete applications on the target
+# ---------------------------------------------------------------------------
+
+
+def check_incomplete(target_progress, session, application: str, run_dir: str, discard: bool) -> list:
+    """Refuse a new application over an incomplete one, or record each incomplete one as discarded.
+
+    The discard goes into the open transaction: a rollback undoes it with the
+    rest. Returns the discarded applications.
+    """
+
+    incomplete = target_progress.incomplete()
+    if not incomplete:
+        return []
+    if not discard:
+        raise IncompleteApplicationError(_incomplete_message(target_progress, incomplete, run_dir))
+    for name in incomplete:
+        session.record_discard(name, application)
+    return incomplete
+
+
+def _incomplete_message(target_progress, incomplete: list, run_dir: str) -> str:
+    lines = []
+    for name in incomplete:
+        pieces = target_progress.of(name)
+        last = pieces[-1]
+        task = f' ({last.task})' if last.task else ''
+        lines.append(
+            f'{name}: último trecho confirmado {last.file}, trecho {last.piece}{task}. '
+            f'Retome com: python3 Aplicar.py {_run_path(run_dir, name)} --resume {name.rsplit("/", 1)[1]}'
+        )
+    return (
+        'O destino tem uma aplicação por trechos que não terminou e deixou uma carga parcial. '
+        + ' '.join(lines)
+        + ' Para começar outra aplicação mesmo assim, use --discard-incomplete.'
+    )
+
+
+def _run_path(run_dir: str, application: str) -> str:
+    client, run, _ = application.split('/')
+    runs = os.path.dirname(os.path.dirname(os.path.abspath(run_dir)))
+    path = os.path.join(runs, client, run)
+    relative = os.path.relpath(path)
+    return relative if not relative.startswith('..') else path
+
+
+# ---------------------------------------------------------------------------
+# Mirror
+# ---------------------------------------------------------------------------
+
+
+class ApplicationProgress:
+    """``progresso.json`` of an application folder, held under a lock while the application goes on."""
+
+    def __init__(self, directory: str, data: dict, lock):
+        self.directory = directory
+        self.data = data
+        self._lock = lock
+
+    @property
+    def path(self) -> str:
+        return os.path.join(self.directory, PROGRESS_FILE)
+
+    @property
+    def attempts(self) -> list:
+        return [dict(attempt) for attempt in self.data['attempts']]
+
+    @property
+    def pieces(self) -> list:
+        return [ProgressRecord(**piece) for piece in self.data['pieces']]
+
+    @classmethod
+    def start(cls, directory: str, application: str, fingerprint: dict) -> 'ApplicationProgress':
+        lock = lock_directory(directory)
+        data = {
+            'version': 1, 'application': application, 'fingerprint': fingerprint, 'status': 'running',
+            'failure': None, 'attempts': [], 'pieces': [],
+        }
+        progress = cls(directory, data, lock)
+        progress._begin_attempt()
+        return progress
+
+    @classmethod
+    def reopen(cls, directory: str, application: str, fingerprint: dict) -> 'ApplicationProgress':
+        """Reopen the mirror of a resumed application, or start one when the folder lost it."""
+
+        lock = lock_directory(directory)
+        try:
+            data = read_mirror(directory)
+        except BaseException:
+            unlock(lock)
+            raise
+        if data is None:
+            data = {
+                'version': 1, 'application': application, 'fingerprint': fingerprint, 'status': 'running',
+                'failure': None, 'attempts': [], 'pieces': [],
+            }
+        progress = cls(directory, data, lock)
+        progress._begin_attempt()
+        return progress
+
+    def replace_pieces(self, records: list):
+        """Take the pieces the target holds, which may be one ahead of the mirror."""
+
+        self.data['pieces'] = [asdict(record) for record in records]
+        self.save()
+
+    def confirm(self, record: ProgressRecord):
+        self.data['pieces'].append(asdict(record))
+        self.save()
+
+    def note(self, text: str):
+        self.data['attempts'][-1].setdefault('notes', []).append(text)
+        self.save()
+
+    def finish(self, result: str, failure: str = None):
+        self.data['status'] = result
+        self.data['failure'] = failure
+        attempt = self.data['attempts'][-1]
+        attempt['finished_at'] = _now()
+        attempt['result'] = result
+        self.save()
+
+    def save(self):
+        temporary = self.path + '.tmp'
+        with open(temporary, 'w', encoding='utf-8') as progress_file:
+            json.dump(self.data, progress_file, indent=2, ensure_ascii=False)
+            progress_file.write('\n')
+            progress_file.flush()
+            os.fsync(progress_file.fileno())
+        os.replace(temporary, self.path)
+
+    def release(self):
+        unlock(self._lock)
+        self._lock = None
+
+    def _begin_attempt(self):
+        self.data['status'] = 'running'
+        self.data['failure'] = None
+        self.data['attempts'].append({'started_at': _now(), 'finished_at': None, 'result': None})
+        self.save()
+
+
+def read_mirror(directory: str):
+    """Data of ``progresso.json`` in an application folder, or None when there is none."""
+
+    path = os.path.join(directory, PROGRESS_FILE)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding='utf-8') as progress_file:
+        return json.load(progress_file)
+
+
+def lock_directory(directory: str):
+    os.makedirs(directory, exist_ok=True)
+    handle = open(os.path.join(directory, LOCK_FILE), 'a+')
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise ApplicationResumeError(f'A aplicação em {directory} está em uso por outro processo.') from None
+    return handle
+
+
+def unlock(handle):
+    if handle is None:
+        return
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    handle.close()
+
+
+# ---------------------------------------------------------------------------
+# Resume point
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ResumePoint:
+    """What a resume takes from the pieces the target holds.
+
+    ``confirmed`` names the pieces already on the target as ``(file,
+    index)``. ``counters`` has the counters of each file up to its last
+    confirmed piece and ``positions`` the numbering where the next piece of
+    each file starts. ``state`` and ``errors_offset`` come from the last
+    confirmed piece.
+    """
+
+    confirmed: set = field(default_factory=set)
+    counters: dict = field(default_factory=dict)
+    positions: dict = field(default_factory=dict)
+    state: dict = None
+    errors_offset: int = None
+    last: ProgressRecord = None
+
+
+def resume_point(plan, records: list, application: str) -> ResumePoint:
+    """Check that the records are a prefix of the plan and turn them into a resume point."""
+
+    expected = list(plan.pieces[:len(records)])
+    for record, piece in zip(records, expected):
+        if (record.file, record.piece, record.start, record.end) != (piece.file, piece.index, piece.start, piece.end):
+            raise ProgressConflictError(
+                f'Os trechos da aplicação {application} no destino não seguem o plano: o destino tem '
+                f'{record.file}, trecho {record.piece}, onde o plano tem {piece.label()}.'
+            )
+    if len(records) > len(plan.pieces):
+        raise ProgressConflictError(f'O destino tem mais trechos da aplicação {application} do que o plano.')
+
+    point = ResumePoint()
+    for record in records:
+        point.confirmed.add((record.file, record.piece))
+        point.counters[record.file] = dict(record.counters)
+        point.positions[record.file] = dict(record.position)
+    if records:
+        point.last = records[-1]
+        point.state = records[-1].state
+        point.errors_offset = records[-1].position.get('errors_offset')
+    return point
+
+
+# ---------------------------------------------------------------------------
+# Transactions
+# ---------------------------------------------------------------------------
+
+
+class SingleTransaction:
+    """Everything in one transaction, ended by the mode: COMMIT in apply, ROLLBACK in dry run."""
+
+    commit = SINGLE
+
+    def __init__(self, session, mode):
+        self._session = session
+        self._mode = mode
+        self.committed = 0
+
+    def after_piece(self, piece, record_for):
+        pass
+
+    def finish(self) -> str:
+        return self._mode.end_transaction(self._session)
+
+
+class PieceTransactions:
+    """One transaction per piece: record its progress, commit, mirror it and begin the next one."""
+
+    def __init__(self, session, progress: ApplicationProgress, report, commit: str, last_piece, committed: int = 0):
+        self.commit = commit
+        self._session = session
+        self._progress = progress
+        self._report = report
+        self._last_piece = last_piece
+        self.committed = committed
+
+    def after_piece(self, piece, record_for):
+        record = record_for(piece, last=piece == self._last_piece)
+        self._session.record_progress(record)
+        try:
+            self._session.commit()
+        except Exception as exc:
+            raise CommitFailedError(f'COMMIT de {piece.label()} falhou: {str(exc).strip()}') from exc
+        self.committed += 1
+        self._report.record_piece(piece)
+        self._progress.confirm(record)
+        if not record.last:
+            self._session.begin()
+
+    def finish(self) -> str:
+        # The last piece committed everything.
+        return COMMITTED
+
+
+def _now() -> str:
+    return datetime.datetime.now().isoformat(timespec='seconds')
