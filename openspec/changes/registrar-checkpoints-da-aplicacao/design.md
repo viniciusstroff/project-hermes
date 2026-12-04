@@ -104,7 +104,7 @@ O `ArtifactApplier` lê cada artefato inteiro com `session.commands()` e roda tu
 
    SETs de sessão sobrevivem ao COMMIT na mesma conexão, mas a retomada abre outra conexão. Ao fim de cada trecho, antes de gravar o progresso, a sessão devolve `resume_state()`, gravado na linha do trecho. No último trecho de um artefato, a captura vem depois do `end_artifact()`.
 
-   No PostgreSQL, o estado é a flag de `standard_conforming_strings` do splitter e as configurações com `source = 'session'` em `pg_settings`, menos `client_encoding`, que a sessão controla. `restore(state)` roda `set_config(nome, valor, false)` para cada uma e repõe a flag. O `search_path` vazio aparece como `""` em `pg_settings` e volta como texto vazio. No MongoDB, o estado é vazio.
+   No PostgreSQL, o estado é a flag de `standard_conforming_strings` do splitter e as configurações com `source = 'session'` em `pg_settings`, menos `client_encoding`, que a sessão controla. `restore(state)` roda `set_config(nome, valor, false)` para cada uma e repõe a flag. O valor de `pg_settings` é o que o `set_config` aceita de volta, inclusive o `search_path` vazio do `pg_dump`. No MongoDB, o estado é vazio.
 
    Alternativas rejeitadas: reexecutar os SETs lidos do artefato, que erra quando a política `continue` desfez um deles; reler o prefixo do artefato na retomada, cujo custo cresce com o prefixo.
 

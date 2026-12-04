@@ -243,6 +243,21 @@ class StandardConformingStringsTest(unittest.TestCase):
 
         self.assertEqual(texts(sql)[-1], "SELECT 'c\\'")
 
+    def test_reset_returns_to_the_server_value_given_by_the_caller(self):
+        # The input starts in the middle of an artifact, after a SET that turned the setting off.
+        sql = (
+            'RESET standard_conforming_strings;\n'
+            "SELECT 'c\\';\n"
+        )
+
+        statements = [
+            statement.text
+            for statement in split_sql(sql.splitlines(keepends=True), standard_conforming_strings=False,
+                                       reset_standard_conforming_strings=True)
+        ]
+
+        self.assertEqual(statements[-1], "SELECT 'c\\'")
+
 
 class CommentTest(unittest.TestCase):
     def test_leading_comments_are_dropped_and_line_points_to_statement(self):

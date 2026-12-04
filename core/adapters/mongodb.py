@@ -21,7 +21,7 @@ import decimal
 import uuid
 
 from core.adapters.ownership import check_owner, claim
-from core.application import Capabilities, Command, DeferredCommandError
+from core.application import Capabilities, Command, DeferredCommandError, ProgressRecord, TargetProgress
 from core.artifacts import ArtifactFormat
 from core.connections import ConnectionConfigError
 from core.operations import (
@@ -50,6 +50,14 @@ NAME = 'mongodb'
 SUPPORTED_VERSIONS = (4, 4)
 REQUIRED_PARAMETERS = ('uri',)
 INSERT_BATCH = 1000
+
+# Control place of the applications by pieces, with the keys of the PostgreSQL tables.
+PIECES_COLLECTION = 'hermes_aplicacao_trechos'
+DISCARDED_COLLECTION = 'hermes_aplicacoes_descartadas'
+_PIECE_FIELDS = (
+    'aplicacao', 'impressao', 'artefato', 'trecho', 'tarefa', 'inicio', 'fim', 'ultimo', 'estado', 'posicao',
+    'contadores',
+)
 # Operations a .jsonl line may carry. Native operations use the same shapes.
 OPERATIONS = ('insert', 'delete_many', 'update_many', 'command')
 _INT64 = (-(2 ** 63), 2 ** 63 - 1)
@@ -255,8 +263,8 @@ class MongoTargetAdapter:
 
     name = NAME
     artifact_format = ArtifactFormat('jsonl', 'jsonl')
-    # Declared maximum. A session outside a replica set reports no transactions.
-    capabilities = Capabilities(transactions=True, savepoints=False, suspend_constraints=False)
+    # Declared maximum. A session outside a replica set reports no transactions and no progress.
+    capabilities = Capabilities(transactions=True, savepoints=False, suspend_constraints=False, progress=True)
     required_parameters = REQUIRED_PARAMETERS
     supported_versions = SUPPORTED_VERSIONS
 
@@ -368,7 +376,7 @@ def _convert(value):
 
 
 class MongoSession:
-    """One client session and one transaction for an application."""
+    """One client session for an application, with one transaction or one per piece."""
 
     def __init__(self, client, database):
         self.client = client
@@ -379,7 +387,10 @@ class MongoSession:
         hello = client.admin.command('hello')
         # Transactions need a replica set, or a sharded cluster behind mongos.
         transactions = bool(hello.get('setName')) or hello.get('msg') == 'isdbgrid'
-        self.capabilities = Capabilities(transactions=transactions, savepoints=False, suspend_constraints=False)
+        # Progress is recorded inside the transaction of each piece.
+        self.capabilities = Capabilities(
+            transactions=transactions, savepoints=False, suspend_constraints=False, progress=transactions,
+        )
         self.transaction_limit_seconds = _transaction_limit(client)
 
     @property
@@ -393,7 +404,10 @@ class MongoSession:
         return description
 
     def begin(self):
-        self._session = self.client.start_session()
+        """Start a transaction in the client session, opened once. Called again after each commit."""
+
+        if self._session is None:
+            self._session = self.client.start_session()
         self._session.start_transaction()
 
     def commands(self, lines, dry_run: bool, first_line: int = 1, source: str = None):
@@ -467,6 +481,52 @@ class MongoSession:
         if self._session is not None:
             self._session.end_session()
         self.client.close()
+
+    # Progress -----------------------------------------------------------------
+
+    def prepare_progress(self):
+        """Create the control collections, with unique indexes, outside any transaction."""
+
+        self.database[PIECES_COLLECTION].create_index(
+            [('aplicacao', 1), ('artefato', 1), ('trecho', 1)], unique=True,
+        )
+        self.database[DISCARDED_COLLECTION].create_index([('aplicacao', 1)], unique=True)
+
+    def read_progress(self) -> TargetProgress:
+        # A find on a collection that does not exist returns nothing and creates nothing.
+        pieces = [
+            ProgressRecord(*(document.get(name) for name in _PIECE_FIELDS))
+            for document in self.database[PIECES_COLLECTION].find({}, session=self._session)
+        ]
+        pieces.sort(key=lambda piece: (piece.application, piece.file, piece.piece))
+        discarded = {
+            document['aplicacao']: document['descartada_por']
+            for document in self.database[DISCARDED_COLLECTION].find({}, session=self._session)
+        }
+        return TargetProgress(tuple(pieces), discarded)
+
+    def record_progress(self, record: ProgressRecord):
+        values = (
+            record.application, record.fingerprint, record.file, record.piece, record.task, record.start,
+            record.end, record.last, record.state, record.position, record.counters,
+        )
+        document = dict(zip(_PIECE_FIELDS, values))
+        document['confirmado_em'] = datetime.datetime.now(datetime.timezone.utc)
+        self.database[PIECES_COLLECTION].insert_one(document, session=self._session)
+
+    def record_discard(self, application: str, discarded_by: str):
+        self.database[DISCARDED_COLLECTION].insert_one({
+            'aplicacao': application,
+            'descartada_por': discarded_by,
+            'descartada_em': datetime.datetime.now(datetime.timezone.utc),
+        }, session=self._session)
+
+    def resume_state(self) -> dict:
+        # A MongoDB session has no settings that an artifact changes.
+        return {}
+
+    def restore(self, state: dict):
+        pass
 
 
 def _failed_index(exc) -> int:

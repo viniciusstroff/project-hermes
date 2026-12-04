@@ -11,12 +11,52 @@ settings the target does not have, such as ``transaction_timeout`` (17) on a
 ``SET`` or ``set_config`` of a parameter the server does not know.
 """
 
+import json
 import re
 
 from core.adapters.postgres_splitter import META_COMMAND, split_sql, standard_conforming_strings_after
-from core.application import Capabilities, Command
+from core.application import Capabilities, Command, ProgressRecord, TargetProgress
 
-CAPABILITIES = Capabilities(transactions=True, savepoints=True, suspend_constraints=True)
+CAPABILITIES = Capabilities(transactions=True, savepoints=True, suspend_constraints=True, progress=True)
+
+# Control place of the applications by pieces. Always qualified: pg_dump leaves search_path empty.
+CONTROL_SCHEMA = 'hermes'
+_CONTROL_EXISTS = (
+    "SELECT pg_catalog.to_regnamespace('hermes') IS NOT NULL, "
+    "pg_catalog.to_regclass('hermes.aplicacao_trechos') IS NOT NULL, "
+    "pg_catalog.to_regclass('hermes.aplicacoes_descartadas') IS NOT NULL"
+)
+_CREATE_SCHEMA = 'CREATE SCHEMA IF NOT EXISTS hermes'
+_CREATE_PIECES = (
+    'CREATE TABLE IF NOT EXISTS hermes.aplicacao_trechos ('
+    'aplicacao text NOT NULL, impressao jsonb NOT NULL, artefato text NOT NULL, trecho integer NOT NULL, '
+    'tarefa text, inicio bigint NOT NULL, fim bigint NOT NULL, ultimo boolean NOT NULL, '
+    'estado jsonb NOT NULL, posicao jsonb NOT NULL, contadores jsonb NOT NULL, '
+    'confirmado_em timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp(), '
+    'PRIMARY KEY (aplicacao, artefato, trecho))'
+)
+_CREATE_DISCARDED = (
+    'CREATE TABLE IF NOT EXISTS hermes.aplicacoes_descartadas ('
+    'aplicacao text PRIMARY KEY, descartada_por text NOT NULL, '
+    'descartada_em timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp())'
+)
+_SELECT_PIECES = (
+    'SELECT aplicacao, impressao, artefato, trecho, tarefa, inicio, fim, ultimo, estado, posicao, contadores '
+    'FROM hermes.aplicacao_trechos ORDER BY aplicacao, artefato, trecho'
+)
+_SELECT_DISCARDED = 'SELECT aplicacao, descartada_por FROM hermes.aplicacoes_descartadas'
+_INSERT_PIECE = (
+    'INSERT INTO hermes.aplicacao_trechos '
+    '(aplicacao, impressao, artefato, trecho, tarefa, inicio, fim, ultimo, estado, posicao, contadores) '
+    'VALUES (%s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)'
+)
+_INSERT_DISCARDED = 'INSERT INTO hermes.aplicacoes_descartadas (aplicacao, descartada_por) VALUES (%s, %s)'
+# Settings changed by SET or set_config in the session. client_encoding belongs to _open().
+_SESSION_SETTINGS = (
+    "SELECT name, setting FROM pg_catalog.pg_settings "
+    "WHERE source = 'session' AND name <> 'client_encoding' ORDER BY name"
+)
+_RESTORE_SETTING = 'SELECT pg_catalog.set_config(%s, %s, false)'
 
 _TRANSACTION_CONTROL = re.compile(r'(?:BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT)\b', re.IGNORECASE)
 _SEQUENCE_CHANGE = re.compile(r'SELECT\s+(?:pg_catalog\s*\.\s*)?setval\s*\(', re.IGNORECASE)
@@ -58,11 +98,25 @@ class PostgresSession:
         }
 
     def begin(self):
+        """Start a transaction. An application by pieces calls it again after each commit."""
+
+        # psycopg2 opens the transaction on the first statement.
+        self._open()
+
+    def _open(self):
+        """Prepare the connection once: encoding, transaction mode and the settings of the server.
+
+        Read again after a commit, in the middle of an artifact, the setting
+        would be the one a SET of the artifact left, and end_artifact() would
+        go back to the wrong value.
+        """
+
+        if self._cursor is not None:
+            return
         # The generated files and pg_dump -E utf-8 are UTF-8.
         set_encoding = getattr(self.connection, 'set_client_encoding', None)
         if set_encoding is not None:
             set_encoding('UTF8')
-        # psycopg2 opens the transaction on the first statement.
         self.connection.autocommit = False
         self._cursor = self.connection.cursor()
         self._cursor.execute('SHOW standard_conforming_strings')
@@ -78,6 +132,7 @@ class PostgresSession:
             source=source or '<sql>',
             standard_conforming_strings=self._standard_conforming_strings,
             first_line=first_line,
+            reset_standard_conforming_strings=self._server_standard_conforming_strings,
         )
         for statement in statements:
             # A later call reads with the setting this text left, as one file would.
@@ -124,6 +179,81 @@ class PostgresSession:
 
     def close(self):
         self.connection.close()
+
+    # Progress -----------------------------------------------------------------
+
+    def prepare_progress(self):
+        """Create the schema and the tables that are missing, then commit.
+
+        Only what is missing: a DBA may create them beforehand and give the
+        load user only INSERT and SELECT, without CREATE on the database.
+        """
+
+        self._open()
+        schema, pieces, discarded = self._control_exists()
+        if not schema:
+            self._cursor.execute(_CREATE_SCHEMA)
+        if not pieces:
+            self._cursor.execute(_CREATE_PIECES)
+        if not discarded:
+            self._cursor.execute(_CREATE_DISCARDED)
+        self.connection.commit()
+
+    def read_progress(self) -> TargetProgress:
+        self._open()
+        _, pieces, discarded = self._control_exists()
+        if not pieces:
+            return TargetProgress()
+        self._cursor.execute(_SELECT_PIECES)
+        records = tuple(ProgressRecord(*_from_json_columns(_values(row))) for row in self._cursor.fetchall())
+        discarded_by = {}
+        if discarded:
+            self._cursor.execute(_SELECT_DISCARDED)
+            discarded_by = {name: by for name, by in (_values(row) for row in self._cursor.fetchall())}
+        return TargetProgress(records, discarded_by)
+
+    def record_progress(self, record: ProgressRecord):
+        self._cursor.execute(_INSERT_PIECE, (
+            record.application, json.dumps(record.fingerprint), record.file, record.piece, record.task,
+            record.start, record.end, record.last, json.dumps(record.state), json.dumps(record.position),
+            json.dumps(record.counters),
+        ))
+
+    def record_discard(self, application: str, discarded_by: str):
+        self._cursor.execute(_INSERT_DISCARDED, (application, discarded_by))
+
+    def resume_state(self) -> dict:
+        """The settings of the session and the standard_conforming_strings of the splitter."""
+
+        self._cursor.execute(_SESSION_SETTINGS)
+        settings = [[name, setting] for name, setting in (_values(row) for row in self._cursor.fetchall())]
+        return {'standard_conforming_strings': self._standard_conforming_strings, 'settings': settings}
+
+    def restore(self, state: dict):
+        for name, setting in state.get('settings', ()):
+            # pg_settings has each value as set_config takes it back, the empty search_path of pg_dump included.
+            self._cursor.execute(_RESTORE_SETTING, (name, setting))
+        self._standard_conforming_strings = state.get(
+            'standard_conforming_strings', self._server_standard_conforming_strings,
+        )
+
+    def _control_exists(self):
+        self._cursor.execute(_CONTROL_EXISTS)
+        return tuple(bool(value) for value in _values(self._cursor.fetchone()))
+
+
+def _values(row) -> tuple:
+    return tuple(row.values()) if isinstance(row, dict) else tuple(row)
+
+
+def _from_json_columns(values: tuple) -> tuple:
+    """Columns of a piece row, with the jsonb ones as Python values whatever the driver returned."""
+
+    json_columns = {1, 8, 9, 10}
+    return tuple(
+        json.loads(value) if index in json_columns and isinstance(value, str) else value
+        for index, value in enumerate(values)
+    )
 
 
 def _command(statement, dry_run: bool, parameters) -> Command:

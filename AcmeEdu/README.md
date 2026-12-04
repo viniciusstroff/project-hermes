@@ -158,3 +158,22 @@ Ele também confere as recusas. Uma execução que já terminou não é retomada
 
 Na última rodada, as 16 verificações passaram.
 
+
+## Prova da aplicação por trechos
+
+O `provar_aplicacao.py` prova o commit por trecho e a retomada da aplicação contra a V2 real. Ele roda dentro de um container na rede `hermes-net`, com as conexões do `.env`:
+
+```bash
+docker exec project-hermes python3 AcmeEdu/provar_aplicacao.py
+```
+
+O script apaga o schema `hermes` da V2, gera a AcmeEdu e aplica com o commit `single`, como referência. Depois de cada aplicação, ele tira uma foto da V2: contagem e md5 de cada tabela, sequences e triggers desligadas. Colunas com `DEFAULT now()`, como `people.created_at`, ficam fora da foto, porque mudam a cada aplicação. Em seguida, ele confere:
+
+- uma aplicação `--commit task` deixa a mesma foto e uma linha em `hermes.aplicacao_trechos` por trecho do plano, com cada tarefa da carga num trecho;
+- uma queda entre os comandos de um trecho e o `COMMIT` dele desfaz só esse trecho. Para derrubar nesse ponto, o script segura um lock em `enrollments` até a aplicação chegar lá. Depois segura outro na tabela de controle, solta o primeiro e espera o registro do progresso parar no segundo. Aí mata o processo com `SIGKILL` e encerra a sessão órfã no servidor. Os trechos anteriores ficam, as triggers continuam desligadas e o `progresso.json` tem os mesmos trechos do destino;
+- uma aplicação nova sobre a incompleta é recusada com o comando de retomada, e uma retomada com um artefato editado é recusada antes de conectar, as duas sem mudar a V2;
+- o `--resume` termina em `committed` com duas tentativas, a mesma foto da referência, os mesmos contadores e o `conferir.py` passando;
+- um comando que falha por uma restrição `CHECK ... NOT VALID` em `enrollments` dá resultado `partial`, código 3, o aviso de restrições suspensas e o comando de retomada. Sem a restrição, a retomada volta à foto da referência;
+- uma aplicação terminada não é retomada.
+
+A pasta criada sai quando tudo passa; com `--manter`, fica. Nas três últimas rodadas, as 18 verificações passaram. O tempo de cada aplicação, medido de fora com o arranque do Python, foi de 2,4 s, 11,9 s e 11,6 s com `single` e de 4,6 s, 10,9 s e 19,6 s com `--commit task`. A variação entre rodadas é maior que a diferença entre os modos, então a AcmeEdu não mede o custo dos trechos: a leitura a mais para o sha256 e um `COMMIT` com `fsync` por trecho precisam ser medidos num cliente grande.

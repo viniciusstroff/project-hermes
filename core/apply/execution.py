@@ -22,9 +22,17 @@ DRY_RUN = 'dry-run'
 STOP = 'stop'
 CONTINUE = 'continue'
 
+# Commit units: everything in one transaction, one commit per artifact, one per piece.
+SINGLE = 'single'
+PHASE = 'phase'
+TASK = 'task'
+COMMIT_UNITS = (SINGLE, PHASE, TASK)
+
 COMMITTED = 'committed'
 ROLLED_BACK = 'rolled_back'
 FAILED = 'failed'
+# A failure after committed pieces: they stay on the target, the piece in progress was rolled back.
+PARTIAL = 'partial'
 
 DEFAULT_BATCH_SIZE = 1000
 
@@ -32,6 +40,7 @@ RESULT_MESSAGES = {
     COMMITTED: 'COMMIT executado, carga gravada no destino',
     ROLLED_BACK: 'ROLLBACK executado, destino sem alterações',
     FAILED: 'ROLLBACK executado, nada da carga foi gravado',
+    PARTIAL: 'ROLLBACK do trecho em andamento; os trechos confirmados continuam no destino',
 }
 
 
@@ -104,16 +113,20 @@ class _DryRunMode(Mode):
 MODES = {mode.name: mode for mode in (_ApplyMode(), _DryRunMode())}
 
 
-def resolve_mode(mode: str, on_error: str, capabilities, adapter: str):
+def resolve_mode(mode: str, on_error: str, capabilities, adapter: str, commit: str = SINGLE):
     """Mode object and error policy, refusing what the declared capabilities cannot honor."""
 
     if mode not in MODES:
         raise ValueError(f'modo inválido: {mode!r}. Use {APPLY} ou {DRY_RUN}.')
+    if commit not in COMMIT_UNITS:
+        raise ValueError(f'unidade de commit inválida: {commit!r}. Use {SINGLE}, {PHASE} ou {TASK}.')
+    if mode == DRY_RUN and commit != SINGLE:
+        raise ValueError(f'o {DRY_RUN} termina em ROLLBACK e só aceita --commit {SINGLE}.')
     mode_object = MODES[mode]
     on_error = on_error or mode_object.default_on_error(capabilities)
     if on_error not in POLICIES:
         raise ValueError(f'política de erro inválida: {on_error!r}. Use {STOP} ou {CONTINUE}.')
-    check_capabilities(capabilities, adapter, mode, on_error)
+    check_capabilities(capabilities, adapter, mode, on_error, commit)
     return mode_object, on_error
 
 
@@ -243,6 +256,19 @@ def run_command(policy, report, item: CommandItem):
     if item.command.error:
         raise UnsupportedStatementError(f'{item.location()}: {item.command.error}')
     policy.execute(item)
+
+
+class CountedLines:
+    """Iterates over lines and counts them, so the next text continues the numbering."""
+
+    def __init__(self, lines):
+        self._lines = lines
+        self.count = 0
+
+    def __iter__(self):
+        for line in self._lines:
+            self.count += 1
+            yield line
 
 
 def summarize_file(counters: dict) -> str:

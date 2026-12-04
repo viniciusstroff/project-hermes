@@ -218,7 +218,8 @@ class PostgresTargetAdapter:
             try:
                 cursor.execute(
                     'SELECT schemaname, tablename FROM pg_catalog.pg_tables '
-                    "WHERE schemaname NOT IN ('information_schema', 'pg_catalog') "
+                    # hermes is the control place of the applications by pieces, not data of the client.
+                    "WHERE schemaname NOT IN ('information_schema', 'pg_catalog', 'hermes') "
                     'ORDER BY schemaname, tablename'
                 )
                 rows = [tuple(row.values()) if isinstance(row, dict) else tuple(row) for row in cursor]

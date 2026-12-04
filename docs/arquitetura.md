@@ -254,9 +254,12 @@ construtor dos clientes, o `Migracao.py` instancia o cliente dentro de
 
 O aplicador não conhece linguagem de banco. O contrato fica em
 `core/application.py`: `Capabilities` (transação, savepoint, suspender
-restrições), `Command` (texto, linha, motivo para pular ou erro) e
-`TargetSession` (`begin`, `commands`, `execute`, `savepoint`, `rollback_to`,
-`release`, `end_artifact`, `commit`, `rollback`, `error_code`, `describe`).
+restrições, registro de progresso), `Command` (texto, linha, motivo para pular
+ou erro) e `TargetSession` (`begin`, `commands`, `execute`, `savepoint`,
+`rollback_to`, `release`, `end_artifact`, `commit`, `rollback`, `error_code`,
+`describe` e os métodos de progresso, descritos em
+[Checkpoint da aplicação](#checkpoint-da-aplicação)). O `begin()` pode ser
+chamado de novo depois de um `commit()`, na mesma conexão.
 Cada adapter de destino declara `capabilities` e abre a sua sessão com
 `session(waits_between_commands=False)`. O `commands(lines, dry_run,
 first_line, source)` lê qualquer sequência de linhas: o aplicador passa o
@@ -271,7 +274,9 @@ O código neutro fica em `core/apply/`:
 |---|---|
 | `run.py` | lê o `manifest.json`: adapter de destino e lista de artefatos com fase, caminho e formato, recusando execuções incompletas |
 | `execution.py` | modos (`apply`, `dry-run`), políticas de erro (`stop`, `continue`) e o tratamento de cada comando, comuns ao aplicador e ao output direto |
-| `applier.py` | `ArtifactApplier`: confere capacidades e formato, abre a sessão e aplica os comandos em transação única, com modo e política de erro |
+| `applier.py` | `ArtifactApplier`: confere capacidades e formato, abre a sessão e aplica os comandos em transação única ou por trecho, com modo, política de erro e unidade de commit, e retoma uma aplicação por trechos |
+| `pieces.py` | plano de trechos de cada artefato e leitura de uma faixa de bytes sem traduzir quebras de linha |
+| `progress.py` | impressão digital da aplicação, espelho `progresso.json`, checagem de aplicação incompleta, ponto de retomada e as transações `single` e por trecho |
 | `report.py` | grava `relatorio.json` e `erros.txt` em `aplicacoes/<timestamp>-<modo>/` |
 | `cli.py` | fluxo de console comum ao `Aplicar.py` e ao `Migracao.py --apply`, com a conexão de `TARGET_*` |
 
@@ -329,8 +334,8 @@ testadas. A diferença conhecida é a barra invertida no meio de um comando: o
 
 ### Aplicador
 
-O `ArtifactApplier(run, open_session, mode, on_error, batch_size=1000)` lê a
-execução, resolve o adapter de destino pelo registro e confere o formato dos
+O `ArtifactApplier(run, open_session, mode, on_error, commit, resume,
+discard_incomplete, batch_size=1000)` lê a execução, resolve o adapter de destino pelo registro e confere o formato dos
 artefatos e as capacidades declaradas. A política padrão vem daí: `stop` no
 `apply` e, no dry run, `continue` quando o destino tem savepoint. A função
 `open_session` só é chamada depois disso, então uma execução incompleta ou um
@@ -360,9 +365,11 @@ cria 1000 subtransações. Com o destino isolado isso é aceitável, mas precisa
 medido numa carga real antes de usar `continue` num banco com réplica.
 
 Falhas esperadas (comando com erro no `stop`, comando não suportado, aspas sem
-fechamento, `COMMIT` recusado) terminam em `ROLLBACK` e devolvem o relatório com
-resultado `failed`. Qualquer outra exceção, inclusive Ctrl+C, também faz
-`ROLLBACK` e grava o relatório antes de ser relançada.
+fechamento, `COMMIT` recusado, aplicação incompleta no destino) terminam em
+`ROLLBACK` e devolvem o relatório com resultado `failed`, ou `partial` quando há
+trecho confirmado. Qualquer outra exceção, inclusive Ctrl+C, também faz
+`ROLLBACK` da transação em andamento e grava o relatório antes de ser
+relançada.
 
 O uso pela linha de comando, o formato do relatório e os cuidados de operação
 estão em [execucao.md](execucao.md#aplicando-os-sqls-no-destino).
@@ -445,6 +452,73 @@ operação renderizada e pula as tarefas confirmadas (`resumed_task()` e
 `skip_task()`). Quando a posição chega ao corte, ele trunca o arquivo ali e
 passa a gravar. Até esse ponto, o arquivo e o checkpoint da fase não mudam,
 então uma retomada recusada deixa a execução como estava.
+
+## Checkpoint da aplicação
+
+Com `--commit phase` ou `task`, o `ArtifactApplier` confirma por trecho. O
+plano vem de `plan_pieces(run, commit)` (`core/apply/pieces.py`). Um trecho é
+uma faixa de bytes `[início, fim)` de um artefato. Com `task`, cada marca de
+tarefa do `checkpoint.json` da geração vira um trecho e cada intervalo não
+vazio fora das marcas vira outro, então os trechos cobrem todos os bytes. Com
+`phase`, ou num artefato em que o checkpoint não serve (geração sem `success`,
+tamanho ou sha256 diferente do `closed` da fase, marcas sobrepostas, fronteira
+no meio de uma linha), o artefato é um trecho só. O `checkpoint.json` é lido
+só por `generation_phases()`, em `core/checkpoint.py`.
+
+Cada trecho é lido isolado pelo `read_range()`, em UTF-8 sem traduzir quebras
+de linha, e passado a `session.commands()` com a linha em que começa no
+artefato. Detectar a fronteira dentro de um iterador sobre o arquivo inteiro
+não serviria: o separador consome a linha inteira em que um comando termina, e
+a sessão já teria o efeito do comando seguinte quando o progresso fosse
+gravado. Por isso o separador recebe também o valor que um `RESET` devolve, o
+do servidor, e não o do início da leitura.
+
+Ao fim de cada trecho, a política descarrega o lote e o aplicador monta um
+`ProgressRecord`: aplicação, impressão digital, artefato, número e faixa do
+trecho, tarefa, se é o último, `resume_state()` da sessão, próximo comando,
+próxima linha, tamanho do `erros.txt` e contadores do artefato. A
+`PieceTransactions` grava o registro com `record_progress()`, faz `COMMIT`,
+grava o espelho `progresso.json` e abre a próxima transação. O registro vai na
+mesma transação dos comandos: fora dela, uma queda entre os dois commits faria
+a retomada reaplicar ou pular um trecho.
+
+Os métodos de progresso da sessão são:
+
+| Método | Papel |
+|---|---|
+| `prepare_progress()` | cria o que falta do lugar de controle, com `COMMIT` próprio, antes do primeiro trecho |
+| `read_progress()` | devolve um `TargetProgress` com os trechos e as aplicações descartadas; sem o lugar de controle, nada |
+| `record_progress(record)` | grava um trecho na transação aberta |
+| `record_discard(aplicação, por)` | grava uma aplicação descartada na transação aberta |
+| `resume_state()` e `restore(state)` | estado de sessão que uma conexão nova precisa para ler e executar o resto de um artefato |
+
+No PostgreSQL, o lugar de controle é o schema `hermes`, com
+`aplicacao_trechos` (chave `aplicacao, artefato, trecho`) e
+`aplicacoes_descartadas`, sempre qualificados, porque o `pg_dump` deixa o
+`search_path` vazio. A sessão confere com `to_regnamespace` e `to_regclass` e
+só cria o que falta. O estado é a lista de configurações com `source =
+'session'` em `pg_settings`, menos `client_encoding`, e o
+`standard_conforming_strings` do separador. O catálogo lido para suspender
+restrições ignora o schema `hermes`. No MongoDB, o lugar de controle são duas
+coleções com índices únicos, e o estado é vazio.
+
+Toda aplicação nova, inclusive o dry run e o output direto, chama
+`check_incomplete()` na primeira transação. Uma aplicação com trechos, nenhum
+deles o último, e sem descarte registrado é uma aplicação incompleta: a nova é
+recusada, ou, com `discard_incomplete`, registra o descarte na própria
+transação.
+
+Na retomada, o aplicador trava a pasta da aplicação antes de conectar e confere
+a impressão digital do espelho. Depois de conectar, lê os trechos da aplicação
+no destino, confere a impressão digital deles, exige que sejam um prefixo do
+plano e que contenham os trechos do espelho, e monta um `ResumePoint`. A sessão
+recebe o estado do último trecho, o relatório recebe os contadores e o
+`erros.txt` volta ao tamanho registrado. Sem espelho, a unidade de commit e a
+política vêm da impressão digital gravada no destino.
+
+O que fica pronto para a aplicação paralela: trechos lidos isoladamente, chave
+por trecho com inserção concorrente segura e estado e contadores por trecho. A
+numeração de comandos ainda depende da leitura em ordem.
 
 ## Métricas da geração
 

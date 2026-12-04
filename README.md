@@ -2,7 +2,7 @@
 
 CLI em Python que gera os scripts SQL para migrar os dados de um cliente da plataforma V1 para a V2. A origem principal é um PostgreSQL legado, complementado por uma base Firebird. O destino é PostgreSQL.
 
-A geração não grava nada no banco de destino. Cada execução produz um diretório com o SQL de cada fase, um log e um manifesto. A carga vem depois, pelo `Aplicar.py`, que aplica esses arquivos numa única transação e tem um modo de dry run. Com a geração separada da aplicação dá para revisar o SQL antes de tocar no destino, validar contra o banco sem alterá-lo e reaplicar os arquivos sem consultar a origem de novo.
+A geração não grava nada no banco de destino. Cada execução produz um diretório com o SQL de cada fase, um log e um manifesto. A carga vem depois, pelo `Aplicar.py`, que aplica esses arquivos numa única transação ou confirmando por trecho, e tem um modo de dry run. Com a geração separada da aplicação dá para revisar o SQL antes de tocar no destino, validar contra o banco sem alterá-lo e reaplicar os arquivos sem consultar a origem de novo.
 
 ## Como funciona
 
@@ -106,7 +106,7 @@ python3 Aplicar.py runs/Acme/20261120-153000 --dry-run
 python3 Aplicar.py runs/Acme/20261120-153000
 ```
 
-O `Aplicar.py` lê do `manifest.json` o adapter de destino e a lista de artefatos e roda os comandos na ordem das fases, numa única transação. A conexão vem das variáveis `TARGET_*`, com os mesmos nomes do `.env` do cliente. Se algo falha, nada da carga fica no destino. Quando o destino tem savepoint, o dry run usa `--on-error continue` por padrão e lista todos os erros de uma vez. Cada aplicação grava `relatorio.json` e `erros.txt` em `aplicacoes/<timestamp>-<modo>/`, dentro da pasta da execução.
+O `Aplicar.py` lê do `manifest.json` o adapter de destino e a lista de artefatos e roda os comandos na ordem das fases, por padrão numa única transação. A conexão vem das variáveis `TARGET_*`, com os mesmos nomes do `.env` do cliente. Se algo falha, nada da carga fica no destino. Com `--commit task`, cada tarefa da geração é confirmada com o seu progresso gravado no destino, e `--resume` continua uma aplicação que falhou do primeiro trecho não confirmado ([detalhes](docs/execucao.md#aplicando-por-trechos)). Quando o destino tem savepoint, o dry run usa `--on-error continue` por padrão e lista todos os erros de uma vez. Cada aplicação grava `relatorio.json` e `erros.txt` em `aplicacoes/<timestamp>-<modo>/`, dentro da pasta da execução.
 
 Para gerar e aplicar de uma vez no destino das chaves `TARGET_*`, use `python3 Migracao.py Acme --dry-run` ou `--apply`. Os modos, as políticas de erro e os cuidados estão em [docs/execucao.md](docs/execucao.md#aplicando-os-sqls-no-destino).
 

@@ -2,10 +2,14 @@
 
 Each application gets ``aplicacoes/<YYYYmmdd-HHMMSS>-<mode>/`` with:
 
-- ``relatorio.json``: mode, error policy, where the commands came from, target
-  adapter and connection without password, timestamps, result and counters per file;
+- ``relatorio.json``: mode, error policy, commit unit, where the commands
+  came from, target adapter and connection without password, timestamps,
+  result, counters per file and, for an application by pieces, the pieces
+  and the attempts;
 - ``erros.txt``: one block per failing statement, written as the errors
   happen, so it can be read during a long application.
+
+A resumed application reuses the folder of its first attempt.
 """
 
 import datetime
@@ -31,14 +35,19 @@ class _FileCounters:
     errors: int = 0
     skipped: dict = field(default_factory=dict)
     duration_seconds: float = None
+    # Seconds spent on this file by earlier attempts of a resumed application.
+    earlier_seconds: float = 0.0
 
-    def as_dict(self) -> dict:
+    def as_dict(self, now: float = None) -> dict:
+        duration = self.duration_seconds
+        if duration is None and now is not None:
+            duration = round(self.earlier_seconds + now - self.started, 3)
         return {
             'file': self.file,
             'executed': self.executed,
             'errors': self.errors,
             'skipped': dict(self.skipped),
-            'duration_seconds': self.duration_seconds,
+            'duration_seconds': duration,
         }
 
 
@@ -56,24 +65,40 @@ class ApplicationReport:
         target: dict,
         clock=datetime.datetime.now,
         source: str = ARTIFACTS,
+        commit: str = 'single',
+        directory: str = None,
     ):
         self.mode = mode
         self.on_error = on_error
         self.source = source
+        self.commit = commit
         self.target = dict(target)
         self.result = None
         self.failure = None
         self.error_count = 0
+        self.application = None
+        self.pieces = None
+        self.attempts = []
+        self.notes = []
+        # A partial application by pieces that confirmed the prepare phase and not the finalize phase.
+        self.constraints_may_be_suspended = False
 
         self._clock = clock
         self.started_at = clock()
         self.finished_at = None
-        self.directory = _create_directory(
-            os.path.join(run_dir, REPORTS_DIR),
-            f'{self.started_at:%Y%m%d-%H%M%S}-{mode}',
-        )
+        if directory is None:
+            self.directory = _create_directory(
+                os.path.join(run_dir, REPORTS_DIR),
+                f'{self.started_at:%Y%m%d-%H%M%S}-{mode}',
+            )
+            errors_mode = 'w'
+        else:
+            # A resumed application: its folder, with the errors of the earlier attempts.
+            os.makedirs(directory, exist_ok=True)
+            self.directory = directory
+            errors_mode = 'a'
         self._files = {}
-        self._errors_file = open(os.path.join(self.directory, ERRORS_FILE), 'w', encoding='utf-8')
+        self._errors_file = open(os.path.join(self.directory, ERRORS_FILE), errors_mode, encoding='utf-8')
 
     @property
     def report_path(self) -> str:
@@ -83,15 +108,51 @@ class ApplicationReport:
     def errors_path(self) -> str:
         return os.path.join(self.directory, ERRORS_FILE)
 
-    def start_file(self, name: str):
-        self._files[name] = _FileCounters(name, time.perf_counter())
+    def start_file(self, name: str, restored: dict = None):
+        """Start counting a file. ``restored`` has its counters from earlier attempts of a resume."""
+
+        counters = _FileCounters(name, time.perf_counter())
+        if restored:
+            counters.executed = restored.get('executed', 0)
+            counters.errors = restored.get('errors', 0)
+            counters.skipped = dict(restored.get('skipped') or {})
+            counters.earlier_seconds = restored.get('duration_seconds') or 0.0
+        self._files[name] = counters
+
+    def restore_file(self, name: str, counters: dict):
+        """A file that earlier attempts of a resume applied to the end."""
+
+        self.start_file(name, counters)
+        self._files[name].duration_seconds = counters.get('duration_seconds')
 
     def end_file(self, name: str):
         counters = self._files[name]
-        counters.duration_seconds = round(time.perf_counter() - counters.started, 3)
+        counters.duration_seconds = round(counters.earlier_seconds + time.perf_counter() - counters.started, 3)
 
     def file_counters(self, name: str) -> dict:
-        return self._files[name].as_dict()
+        """Counters of a file; while it runs, the duration so far."""
+
+        return self._files[name].as_dict(time.perf_counter())
+
+    def restore_errors(self, count: int, offset: int = None):
+        """Errors of the confirmed pieces of a resume, and ``erros.txt`` cut where the last of them left it."""
+
+        self.error_count = count
+        if offset is not None:
+            self._errors_file.flush()
+            self._errors_file.truncate(offset)
+            self._errors_file.seek(offset)
+
+    def errors_offset(self) -> int:
+        self._errors_file.flush()
+        return self._errors_file.tell()
+
+    def set_pieces(self, total: int, committed: int = 0, last: dict = None):
+        self.pieces = {'total': total, 'committed': committed, 'last': last}
+
+    def record_piece(self, piece):
+        self.pieces['committed'] += 1
+        self.pieces['last'] = {'file': piece.file, 'piece': piece.index, 'task': piece.task}
 
     def record_executed(self, name: str, count: int = 1):
         self._files[name].executed += count
@@ -123,7 +184,7 @@ class ApplicationReport:
         now = time.perf_counter()
         for counters in self._files.values():
             if counters.duration_seconds is None:
-                counters.duration_seconds = round(now - counters.started, 3)
+                counters.duration_seconds = round(counters.earlier_seconds + now - counters.started, 3)
 
         self._errors_file.close()
         with open(self.report_path, 'w', encoding='utf-8') as report_file:
@@ -132,8 +193,10 @@ class ApplicationReport:
 
     def as_dict(self) -> dict:
         return {
+            'application': self.application,
             'mode': self.mode,
             'on_error': self.on_error,
+            'commit': self.commit,
             'source': self.source,
             'target': self.target,
             'started_at': self.started_at.isoformat(timespec='seconds'),
@@ -142,6 +205,10 @@ class ApplicationReport:
             'failure': self.failure,
             'errors': self.error_count,
             'files': [counters.as_dict() for counters in self._files.values()],
+            'pieces': self.pieces,
+            'attempts': self.attempts,
+            'notes': self.notes,
+            'constraints_may_be_suspended': self.constraints_may_be_suspended,
         }
 
 

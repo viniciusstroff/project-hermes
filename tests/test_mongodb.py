@@ -68,9 +68,16 @@ class FakeCollection:
     def calls(self):
         return self.database.calls
 
-    def find(self, filter, projection):
+    def find(self, filter, projection=None, session=None):
         self.calls.append(('find', self.name, filter, projection))
         return FakeCursor(self.database.documents.get(self.name, []), self.calls)
+
+    def insert_one(self, document, session=None):
+        self.calls.append(('insert_one', self.name, dict(document)))
+        self.database.documents.setdefault(self.name, []).append(dict(document))
+
+    def create_index(self, keys, unique=False):
+        self.calls.append(('create_index', self.name, keys, unique))
 
     def aggregate(self, pipeline):
         self.calls.append(('aggregate', self.name, pipeline))
@@ -347,6 +354,55 @@ class MongoSessionTest(unittest.TestCase):
             ('commit_transaction',),
         ])
         self.assertEqual(session.pending, 0)
+
+    def test_begin_after_commit_starts_a_transaction_in_the_same_session(self):
+        database = FakeDatabase()
+        client = FakeClient(database)
+        sessions = []
+        start_session = client.start_session
+        client.start_session = lambda: sessions.append(1) or start_session()
+        session = MongoSession(client, database)
+
+        session.begin()
+        session.commit()
+        session.begin()
+        session.commit()
+
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(database.calls, [
+            ('start_transaction',), ('commit_transaction',), ('start_transaction',), ('commit_transaction',),
+        ])
+
+    def test_progress_goes_to_the_control_collections(self):
+        from core.application import ProgressRecord
+
+        database = FakeDatabase()
+        session = MongoSession(FakeClient(database), database)
+        session.prepare_progress()
+        session.begin()
+        record = ProgressRecord(
+            application='Acme/1/a', fingerprint={'commit': 'task'}, file='03_load_transformed_data.jsonl', piece=1,
+            task='courses', start=0, end=10, last=False, state={}, position={'next_command': 1}, counters={},
+        )
+        session.record_progress(record)
+        session.record_discard('Acme/1/velha', 'Acme/1/a')
+
+        self.assertIn(
+            ('create_index', 'hermes_aplicacao_trechos', [('aplicacao', 1), ('artefato', 1), ('trecho', 1)], True),
+            database.calls,
+        )
+        self.assertIn(('create_index', 'hermes_aplicacoes_descartadas', [('aplicacao', 1)], True), database.calls)
+        progress = session.read_progress()
+        self.assertEqual(progress.pieces, (record,))
+        self.assertEqual(progress.discarded, {'Acme/1/velha': 'Acme/1/a'})
+        self.assertEqual(session.resume_state(), {})
+
+    def test_progress_needs_transactions(self):
+        replica = MongoSession(FakeClient(FakeDatabase(), replica_set=True), FakeDatabase())
+        standalone = MongoSession(FakeClient(FakeDatabase(), replica_set=False), FakeDatabase())
+
+        self.assertTrue(replica.capabilities.progress)
+        self.assertFalse(standalone.capabilities.progress)
 
     def test_batch_failure_names_the_position_and_the_code(self):
         database = FakeDatabase(fail_insert=1)

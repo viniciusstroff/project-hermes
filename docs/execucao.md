@@ -67,6 +67,9 @@ python3 Migracao.py Acme --dry-run
 # Gera e aplica no destino
 python3 Migracao.py Acme --apply
 
+# Gera e aplica confirmando cada trecho, para poder retomar depois de uma falha
+python3 Migracao.py Acme --apply --commit task
+
 # Grava os arquivos e valida no destino durante a geração
 python3 Migracao.py Acme --output hybrid --dry-run
 
@@ -80,7 +83,7 @@ python3 Migracao.py Acme --workers 4 --worker-mode process
 python3 Migracao.py Acme --resume 20261126-101500
 ```
 
-Com `--apply` ou `--dry-run`, o `Migracao.py` aplica a execução que acabou de gerar no banco das chaves `TARGET_*` do `.env`, o mesmo que a geração consulta. A aplicação só começa se a geração terminou com status `success`. Ela funciona como o `Aplicar.py`, descrito em [Aplicando os SQLs no destino](#aplicando-os-sqls-no-destino). O `--on-error` também vale aqui.
+Com `--apply` ou `--dry-run`, o `Migracao.py` aplica a execução que acabou de gerar no banco das chaves `TARGET_*` do `.env`, o mesmo que a geração consulta. A aplicação só começa se a geração terminou com status `success`. Ela funciona como o `Aplicar.py`, descrito em [Aplicando os SQLs no destino](#aplicando-os-sqls-no-destino). O `--on-error`, o `--commit` e o `--discard-incomplete` também valem aqui. A retomada de uma aplicação fica só no `Aplicar.py`, porque o `--resume` do `Migracao.py` é da geração.
 
 Com `--output direct` ou `hybrid`, os comandos rodam no destino durante a geração e nada é aplicado depois. Ver [Executando no destino durante a geração](#executando-no-destino-durante-a-geração).
 
@@ -226,7 +229,7 @@ jq -c 'select(.level == "error")' runs/AcmeEdu/20261126-160849/logs/migration.js
 
 ## Aplicando os SQLs no destino
 
-O `Aplicar.py` aplica os artefatos de uma execução já gerada, na ordem das fases e numa única transação. Ou a carga inteira entra, ou nada entra.
+O `Aplicar.py` aplica os artefatos de uma execução já gerada, na ordem das fases. Por padrão, tudo roda numa única transação: ou a carga inteira entra, ou nada entra. Para confirmar aos poucos e poder retomar, veja [Aplicando por trechos](#aplicando-por-trechos).
 
 ```bash
 export TARGET_HOST=localhost TARGET_PORT=5432 TARGET_NAME=tenant TARGET_USER=tenant TARGET_PASS=tenant
@@ -292,7 +295,7 @@ runs/Acme/20261124-153000/aplicacoes/
     erros.txt
 ```
 
-O `relatorio.json` traz modo, política de erro, adapter e destino sem senha, início, fim, resultado (`committed`, `rolled_back` ou `failed`) e o motivo da falha. Por arquivo, traz comandos executados, comandos com erro, comandos pulados por motivo e duração.
+O `relatorio.json` traz o nome da aplicação (`<cliente>/<execução>/<pasta>`), modo, política de erro, unidade de commit, adapter e destino sem senha, início, fim, resultado (`committed`, `rolled_back`, `failed` ou `partial`) e o motivo da falha. Por arquivo, traz comandos executados, comandos com erro, comandos pulados por motivo e duração. Numa aplicação por trechos, traz também os trechos (total, confirmados e o último), as tentativas e as notas, como o motivo de um artefato virar um trecho só.
 
 O `erros.txt` tem um bloco por comando que falhou, com arquivo, número do comando, linha inicial, código do erro dado pelo adapter (o `SQLSTATE` no PostgreSQL), mensagem e o comando truncado em 500 caracteres. Ele é gravado à medida que os erros acontecem, então dá para acompanhar uma carga longa:
 
@@ -311,19 +314,116 @@ Durante a aplicação, o terminal mostra o início de cada arquivo, uma linha a 
 | Código | Situação |
 |---|---|
 | 0 | terminou em `COMMIT` ou, no dry run, em `ROLLBACK` |
-| 1 | a aplicação falhou, a execução estava incompleta, o destino não tem a capacidade pedida ou recusou a conexão |
+| 1 | a aplicação falhou sem deixar trecho no destino, a execução estava incompleta, o destino não tem a capacidade pedida, recusou a conexão ou tem uma aplicação incompleta, ou a retomada foi recusada antes de conectar |
 | 2 | faltou uma variável `TARGET_*` obrigatória, o `TARGET_ADAPTER` difere do manifesto ou algum argumento é inválido |
-| 130 | interrompida com Ctrl+C; a transação foi desfeita |
+| 3 | a aplicação por trechos falhou e deixou trechos confirmados no destino (`partial`) |
+| 130 | interrompida com Ctrl+C; a transação em andamento foi desfeita |
 
 Um dry run com erros termina com código 0. Confira a linha `Comandos com erro` no fim da saída ou o `erros.txt`.
 
 ### Cuidados
 
-- O destino fica bloqueado durante toda a aplicação, porque o `TRUNCATE` segura o lock até o fim da transação. Rode só em janela sem uso concorrente, como já acontece com a carga.
+- Com `--commit single`, o destino fica bloqueado durante toda a aplicação, porque o `TRUNCATE` segura o lock até o fim da transação. Rode só em janela sem uso concorrente, como já acontece com a carga.
 - O aplicador recusa execuções com status diferente de `success`, sem o adapter de destino no manifesto, com algum artefato listado ausente ou com formato diferente do adapter. No modo debug o `02_copy_compatible_entities.sql` também existe, com no máximo o limite de linhas por entidade.
 - Num `apply` que falha, os `setval` que já rodaram continuam valendo, porque sequences não voltam no `ROLLBACK`. As tabelas voltam ao estado anterior e a próxima carga ajusta as sequences de novo.
 - No dry run, o `nextval` dos defaults de coluna avança as sequences. A carga real corrige isso pelos `setval` do `04` e também pelos do `pg_dump` quando a cópia nativa está ligada.
-- Um erro perto do fim descarta a carga inteira. Em cargas longas, rode o dry run antes, de preferência numa cópia do destino.
+- Um erro perto do fim descarta a carga inteira. Em cargas longas, rode o dry run antes, de preferência numa cópia do destino, ou aplique por trechos.
+
+## Aplicando por trechos
+
+Com `--commit phase` ou `--commit task`, a aplicação confirma o destino aos poucos. Uma falha desfaz só o trecho em andamento, e a aplicação continua depois do último trecho confirmado.
+
+```bash
+# Confirma cada trecho: um por tarefa da geração e um por intervalo entre tarefas
+python3 Aplicar.py runs/Acme/20261124-153000 --commit task
+
+# Confirma cada artefato
+python3 Aplicar.py runs/Acme/20261124-153000 --commit phase
+
+# Retoma do primeiro trecho que não foi confirmado
+python3 Aplicar.py runs/Acme/20261124-153000 --resume 20261124-161500-apply
+```
+
+O dry run e o output direto continuam numa transação só e aceitam apenas `--commit single`.
+
+### Trechos
+
+Com `task`, os trechos vêm do `checkpoint.json` da geração. Cada tarefa vira um trecho, e cada intervalo fora das tarefas vira outro: a limpeza da fase `01`, os comentários entre tarefas, os ajustes de sequence da fase `04`. Uma fase sem tarefa é um trecho só.
+
+Um artefato também vira um trecho só quando o checkpoint não serve para ele: a geração não terminou com `success`, o arquivo tem tamanho ou sha256 diferente do registrado, as marcas se sobrepõem ou uma fronteira cai no meio de uma linha. Os outros artefatos continuam por tarefa. O motivo aparece no console e nas `notes` do relatório.
+
+Nos modos `phase` e `task`, o aplicador lê cada artefato uma vez antes de conectar, para calcular o sha256.
+
+### Progresso no destino
+
+Cada trecho grava o seu progresso no destino, na mesma transação dos comandos dele. Assim uma queda entre o `COMMIT` e qualquer gravação local nunca faz a retomada aplicar um trecho duas vezes nem pular um trecho. O destino também é o único lugar que avisa outra máquina de que há uma carga parcial.
+
+No PostgreSQL, o progresso fica no schema `hermes`, criado na primeira aplicação por trechos:
+
+- `hermes.aplicacao_trechos`: uma linha por trecho confirmado, com a aplicação, a impressão digital, o artefato, o número e a faixa de bytes do trecho, a tarefa, se é o último, o estado da sessão, a posição e os contadores. As linhas ficam depois do sucesso, para auditoria;
+- `hermes.aplicacoes_descartadas`: as aplicações incompletas descartadas e quem as descartou.
+
+O usuário da carga precisa poder criar o schema. Se não puder, um DBA cria antes e dá só leitura e inserção:
+
+```sql
+CREATE SCHEMA hermes;
+CREATE TABLE hermes.aplicacao_trechos (
+    aplicacao text NOT NULL, impressao jsonb NOT NULL, artefato text NOT NULL, trecho integer NOT NULL,
+    tarefa text, inicio bigint NOT NULL, fim bigint NOT NULL, ultimo boolean NOT NULL,
+    estado jsonb NOT NULL, posicao jsonb NOT NULL, contadores jsonb NOT NULL,
+    confirmado_em timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (aplicacao, artefato, trecho)
+);
+CREATE TABLE hermes.aplicacoes_descartadas (
+    aplicacao text PRIMARY KEY, descartada_por text NOT NULL,
+    descartada_em timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+GRANT USAGE ON SCHEMA hermes TO tenant;
+GRANT SELECT, INSERT ON hermes.aplicacao_trechos, hermes.aplicacoes_descartadas TO tenant;
+```
+
+No MongoDB, o progresso fica nas coleções `hermes_aplicacao_trechos` e `hermes_aplicacoes_descartadas`, com índices únicos nas mesmas chaves.
+
+A pasta da aplicação ganha um `progresso.json`, gravado depois de cada `COMMIT`, com os trechos confirmados e as tentativas. Ele é uma cópia para leitura: o destino manda, e o arquivo pode estar um trecho atrás.
+
+### Falha e retomada
+
+Uma falha depois de algum trecho confirmado termina com resultado `partial` e código de saída 3. O resumo mostra quantos trechos foram confirmados, o último deles e o comando de retomada:
+
+```text
+Resultado: partial. ROLLBACK do trecho em andamento; os trechos confirmados continuam no destino.
+Motivo: 03_load_transformed_data.sql, comando 6001, linha 6012: ...
+Trechos confirmados: 6 de 12; o último foi 03_load_transformed_data.sql, trecho 2 (courses).
+[AVISO] As restrições do destino podem estar suspensas: a preparação foi confirmada e a finalização não terminou.
+Para retomar: python3 Aplicar.py runs/Acme/20261124-153000 --resume 20261124-161500-apply
+```
+
+Corrija a causa e rode o comando de retomada. Antes de conectar, a retomada confere se os artefatos e o plano de trechos são os mesmos da primeira tentativa. Depois de conectar, confere os trechos da aplicação no destino, restaura o estado da sessão do último trecho confirmado (o `search_path` vazio do `pg_dump`, por exemplo) e segue do trecho seguinte. Os contadores, a numeração dos comandos e o `erros.txt` voltam ao ponto do último trecho confirmado, então o relatório final fica igual ao de uma aplicação sem falha, com as tentativas listadas.
+
+A retomada é recusada quando:
+
+- a aplicação já terminou ou foi descartada;
+- um artefato mudou desde a primeira tentativa; a mensagem nomeia o artefato;
+- `--commit` ou `--on-error` vêm diferentes dos da primeira tentativa (os dois são opcionais na retomada);
+- o destino não tem trecho da aplicação, ou não tem um trecho que o `progresso.json` registra; nesse caso o destino não é o mesmo ou foi restaurado;
+- outra retomada da mesma pasta está rodando.
+
+Sem trecho confirmado, a falha não deixou nada da aplicação no destino: aplique de novo, sem `--resume`.
+
+Se a pasta da aplicação sumiu, a retomada a cria de novo a partir do destino. Os erros das tentativas anteriores não voltam ao `erros.txt`, e o relatório registra isso.
+
+### Aplicação incompleta no destino
+
+Toda aplicação nova, por trechos ou não, no dry run e no output direto, lê o progresso do destino antes do primeiro comando. Se houver uma aplicação por trechos que não terminou, ela é recusada, e a mensagem mostra o comando de retomada. Para começar outra aplicação mesmo assim, use `--discard-incomplete`: a aplicação incompleta fica registrada como descartada, na transação da aplicação nova. Num dry run ou numa aplicação `single` que falha, o descarte volta junto com o resto.
+
+### Cuidados
+
+- O `TRUNCATE` da fase `01` fica definitivo no primeiro `COMMIT`. Depois de uma falha, o destino fica sem os dados antigos, com a carga pela metade e com as restrições suspensas até a fase `04` terminar. Quem ler o destino durante a aplicação também vê a carga pela metade. Rode em janela sem uso.
+- O destino recebe uma aplicação por vez. Duas aplicações novas ao mesmo tempo, de máquinas diferentes, passam as duas pela checagem antes de confirmar qualquer trecho.
+- Se a máquina ou a rede cair, o servidor pode segurar a transação do trecho até perceber a conexão morta, e a retomada espera o lock. No PostgreSQL, encerre a sessão antiga com `pg_terminate_backend` antes de retomar.
+- O estado restaurado na retomada cobre as configurações de sessão. Um `Native` do cliente que use `SET ROLE`, tabela temporária ou prepared statement no meio de uma fase não é restaurado.
+- Com `--on-error continue`, o `COMMIT` de cada trecho zera as subtransações da política. O limite passa a ser a maior tarefa, não a carga inteira.
+- No MongoDB, cada trecho precisa caber no `transactionLifetimeLimitSeconds` do servidor.
 
 ---
 
