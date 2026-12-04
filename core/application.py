@@ -7,7 +7,7 @@ commands to skip, how a transaction and a savepoint work, what an error code
 is) lives in the session of the adapter.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Protocol
 
 
@@ -23,6 +23,9 @@ class Capabilities:
 
     suspend_constraints: bool
     """Turn off triggers and constraint checks while loading."""
+
+    progress: bool = False
+    """Record and read the progress of an application on the target, inside the transaction of a piece."""
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,54 @@ class Command:
     error: str = None
     payload: Any = None
     """Parsed form of the command, when the session reads it into something other than text."""
+
+
+@dataclass(frozen=True)
+class ProgressRecord:
+    """One committed piece of an application, as the target keeps it.
+
+    ``application`` is ``<client>/<run>/<application folder>``.
+    ``fingerprint`` is the whole fingerprint of the application, so that a
+    resume works without the application folder. ``piece`` counts the
+    pieces of ``file`` from 1 and ``start`` and ``end`` are its bytes.
+    ``last`` marks the last piece of the application. ``state`` is the
+    ``resume_state()`` of the session at the end of the piece. ``position``
+    has the next command, the next line and the size of the errors file;
+    ``counters`` has the counters of ``file`` up to the end of the piece.
+    """
+
+    application: str
+    fingerprint: dict
+    file: str
+    piece: int
+    task: str
+    start: int
+    end: int
+    last: bool
+    state: dict
+    position: dict
+    counters: dict
+
+
+@dataclass(frozen=True)
+class TargetProgress:
+    """Pieces and discarded applications read from the target."""
+
+    pieces: tuple = ()
+    discarded: dict = field(default_factory=dict)
+    """Discarded application, mapped to the application that discarded it."""
+
+    def of(self, application: str) -> list:
+        return [piece for piece in self.pieces if piece.application == application]
+
+    def finished(self, application: str) -> bool:
+        return any(piece.last for piece in self.of(application))
+
+    def incomplete(self) -> list:
+        """Applications with committed pieces, none of them last, not discarded, by name."""
+
+        names = sorted({piece.application for piece in self.pieces})
+        return [name for name in names if name not in self.discarded and not self.finished(name)]
 
 
 class ArtifactReadError(ValueError):
@@ -116,22 +167,50 @@ class TargetSession(Protocol):
 
     def close(self) -> None: ...
 
+    # Progress, for a session whose capabilities include ``progress``.
 
-def required_capability(mode: str, on_error: str) -> list:
-    """Capabilities a mode and an error policy need, with the reason, in check order."""
+    def prepare_progress(self) -> None:
+        """Create what is missing of the control place, and commit, before the first ``begin()``."""
+        ...
+
+    def read_progress(self) -> TargetProgress:
+        """Read the recorded pieces and discarded applications. Without a control place, nothing."""
+        ...
+
+    def record_progress(self, record: ProgressRecord) -> None:
+        """Record a piece inside the open transaction, after every command of the piece ran."""
+        ...
+
+    def record_discard(self, application: str, discarded_by: str) -> None:
+        """Record inside the open transaction that ``application`` was discarded."""
+        ...
+
+    def resume_state(self) -> dict:
+        """Serializable state a new connection needs to read and run the rest of an artifact."""
+        ...
+
+    def restore(self, state: dict) -> None:
+        """Bring back a ``resume_state()`` inside the open transaction, before the first command."""
+        ...
+
+
+def required_capability(mode: str, on_error: str, commit: str = 'single') -> list:
+    """Capabilities a mode, an error policy and a commit unit need, with the reason, in check order."""
 
     needs = [('transactions', f'o modo {mode} precisa de transação')]
     if on_error == 'continue':
         needs.append(('savepoints', 'a política continue precisa de savepoint'))
+    if commit != 'single':
+        needs.append(('progress', f'o commit por {commit} grava o progresso no destino'))
     return needs
 
 
-def check_capabilities(capabilities: Capabilities, adapter: str, mode: str, on_error: str):
-    """Refuse a mode or policy the target cannot honor, naming the missing capability."""
+def check_capabilities(capabilities: Capabilities, adapter: str, mode: str, on_error: str, commit: str = 'single'):
+    """Refuse a mode, policy or commit unit the target cannot honor, naming the missing capability."""
 
-    for name, reason in required_capability(mode, on_error):
+    for name, reason in required_capability(mode, on_error, commit):
         if not getattr(capabilities, name):
             raise CapabilityError(f"O destino '{adapter}' não suporta {_LABELS[name]}: {reason}.")
 
 
-_LABELS = {'transactions': 'transações', 'savepoints': 'savepoints'}
+_LABELS = {'transactions': 'transações', 'savepoints': 'savepoints', 'progress': 'registro de progresso'}

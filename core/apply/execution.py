@@ -110,16 +110,20 @@ class _DryRunMode(Mode):
 MODES = {mode.name: mode for mode in (_ApplyMode(), _DryRunMode())}
 
 
-def resolve_mode(mode: str, on_error: str, capabilities, adapter: str):
+def resolve_mode(mode: str, on_error: str, capabilities, adapter: str, commit: str = SINGLE):
     """Mode object and error policy, refusing what the declared capabilities cannot honor."""
 
     if mode not in MODES:
         raise ValueError(f'modo inválido: {mode!r}. Use {APPLY} ou {DRY_RUN}.')
+    if commit not in COMMIT_UNITS:
+        raise ValueError(f'unidade de commit inválida: {commit!r}. Use {SINGLE}, {PHASE} ou {TASK}.')
+    if mode == DRY_RUN and commit != SINGLE:
+        raise ValueError(f'o {DRY_RUN} termina em ROLLBACK e só aceita --commit {SINGLE}.')
     mode_object = MODES[mode]
     on_error = on_error or mode_object.default_on_error(capabilities)
     if on_error not in POLICIES:
         raise ValueError(f'política de erro inválida: {on_error!r}. Use {STOP} ou {CONTINUE}.')
-    check_capabilities(capabilities, adapter, mode, on_error)
+    check_capabilities(capabilities, adapter, mode, on_error, commit)
     return mode_object, on_error
 
 
