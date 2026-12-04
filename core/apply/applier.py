@@ -37,7 +37,8 @@ from core.apply.execution import (
     run_command,
     summarize_file,
 )
-from core.apply.pieces import plan_pieces, read_range
+from core.apply.parallel import PieceFailed, Workers, run_group
+from core.apply.pieces import Group, plan_pieces, plan_steps, read_range, unknown_writes
 from core.apply.progress import (
     ApplicationProgress,
     ApplicationResumeError,
@@ -106,9 +107,12 @@ class ArtifactApplier:
         report_clock=None,
         log: Callable[[str], None] = None,
         progress_every: int = DEFAULT_PROGRESS_EVERY,
+        workers: int = 1,
     ):
         if batch_size < 1 or progress_every < 1:
             raise ValueError('batch_size e progress_every precisam ser maiores que zero')
+        if workers < 1:
+            raise ValueError('workers precisa ser 1 ou mais')
 
         self.run = run if isinstance(run, GeneratedRun) else GeneratedRun.load(run)
         self.adapter = resolve_adapter(self.run.target_adapter, 'target')
@@ -123,6 +127,7 @@ class ArtifactApplier:
         self.resume = resume
         self.batch_size = batch_size
         self.progress_every = progress_every
+        self.workers = workers
         self.report = None
         self.on_error = None
         self.commit = None
@@ -152,6 +157,8 @@ class ArtifactApplier:
     def _configure(self, on_error: str, commit: str):
         """Mode, policy, commit unit, piece plan and fingerprint, refusing what the target cannot honor."""
 
+        if self.workers > 1 and (self.mode != APPLY or commit != TASK):
+            raise ValueError(f'mais de um worker exige o {APPLY} com --commit {TASK}.')
         self._mode, self.on_error = resolve_mode(self.mode, on_error, self.capabilities, self.run.target_adapter, commit)
         self.commit = commit
         self.plan = plan_pieces(self.run, commit)
@@ -276,7 +283,7 @@ class ArtifactApplier:
             attempt.transactions = PieceTransactions(session, attempt.progress, report, self.commit, self.plan.pieces[-1])
         else:
             attempt.transactions = SingleTransaction(session, self._mode)
-        self._apply_artifacts(session, report, attempt.transactions, ResumePoint())
+        self._apply_artifacts(session, report, attempt, ResumePoint())
         return attempt.transactions.finish()
 
     def _resume(self, session, report: ApplicationReport, attempt: '_Attempt', progress: ApplicationProgress) -> str:
@@ -308,12 +315,15 @@ class ArtifactApplier:
         self._check_mirror(attempt.progress, records)
         attempt.progress.replace_pieces(records)
 
-        point = resume_point(self.plan, records, application)
-        last = point.last
+        point = resume_point(self.plan, records, application, plan_steps(self.plan, workers=2))
+        last = point.last or records[-1]
         report.set_pieces(len(self.plan.pieces), len(records), {'file': last.file, 'piece': last.piece, 'task': last.task})
         errors = sum(counters.get('errors', 0) for counters in point.counters.values())
         if self._mirror_found:
             report.restore_errors(errors, point.errors_offset)
+            # Errors of parallel pieces merged after the last piece of the main session: written again, in order.
+            for record, offset in point.remerge:
+                report.write_errors(record.file, record.errors, offset)
         else:
             report.restore_errors(errors)
             note = 'a pasta da aplicação não existia: os erros das tentativas anteriores não estão no erros.txt'
@@ -328,13 +338,17 @@ class ArtifactApplier:
         if target.finished(application):
             # The last commit happened and the mirror did not record it.
             self._log('O destino já tem todos os trechos desta aplicação; o espelho foi corrigido.')
-            self._apply_artifacts(session, report, attempt.transactions, point)
+            self._apply_artifacts(session, report, attempt, point)
             session.rollback()
             return COMMITTED
 
-        session.restore(point.state)
+        if point.state is not None:
+            session.restore(point.state)
+        # Committed, so a group that starts now does not undo the settings when the main transaction ends.
+        session.commit()
+        session.begin()
         self._log(f'Retomando {application}: {len(records)} de {len(self.plan.pieces)} trechos já estão no destino.')
-        self._apply_artifacts(session, report, attempt.transactions, point)
+        self._apply_artifacts(session, report, attempt, point)
         return attempt.transactions.finish()
 
     def _check_mirror(self, progress: ApplicationProgress, records: list):
@@ -377,31 +391,120 @@ class ArtifactApplier:
             attempt.progress.release()
         report.finish(result, failure)
 
-    def _apply_artifacts(self, session, report: ApplicationReport, transactions, point: ResumePoint):
+    def _apply_artifacts(self, session, report: ApplicationReport, attempt: '_Attempt', point: ResumePoint):
+        transactions = attempt.transactions
         policy = POLICIES[self.on_error](session, report, self.batch_size)
         dry_run = self.mode == DRY_RUN
+        # A group left in the middle by an earlier attempt runs as a group even with one worker.
+        workers = self.workers if self.workers > 1 or not point.group_done else 2
+        steps = plan_steps(self.plan, workers)
+        if self.workers > 1:
+            unknown = unknown_writes(self.plan)
+            if unknown:
+                note = (f'{len(unknown)} trechos de tarefa sem o registro do que gravam rodam sozinhos: '
+                        'a execução foi gerada antes da aplicação paralela')
+                report.notes.append(note)
+                self._log(f'[AVISO] {note}')
+        artifacts = {artifact.name: artifact for artifact in self.run.artifacts}
+        pool = None
+        try:
+            for artifact in self.run.artifacts:
+                file_steps = [step for step in steps if _step_file(step) == artifact.name]
+                remaining = [step for step in file_steps if not _step_confirmed(step, point)]
+                if not remaining:
+                    # Applied to the end by earlier attempts of a resume.
+                    report.restore_file(artifact.name, point.counters[artifact.name])
+                    continue
+                resumed = artifact.name in point.counters
+                reading = Reading(point.commands.get(artifact.name, 0), _first_piece(remaining[0]).first_line)
+                self._log(f'Aplicando {artifact.name}' + (f', a partir de {_first_piece(remaining[0]).label()}' if resumed else ''))
+                report.start_file(artifact.name, point.counters.get(artifact.name))
+                for step in remaining:
+                    if isinstance(step, Group):
+                        if pool is None:
+                            pool = Workers(self.workers, self._open_session, self.run.target_adapter, self.mode,
+                                           self.on_error, self.commit, self.batch_size)
+                        self._apply_group(step, session, report, attempt, artifacts, reading, point, pool)
+                        continue
+                    piece = step
+                    reading.line = piece.first_line
+                    before = Reading(reading.command, reading.line), report.file_counters(artifact.name)
+                    self._apply_piece(session, policy, report, artifact, piece.start, piece.end, reading, dry_run)
+                    policy.flush()
+                    if piece.last_in_file:
+                        session.end_artifact()
+                        report.end_file(artifact.name)
+                    transactions.after_piece(
+                        piece,
+                        lambda piece, last, before=before: self._record(session, report, piece, reading, before, last),
+                    )
+                self._log(summarize_file(report.file_counters(artifact.name)))
+        finally:
+            if pool is not None:
+                pool.close()
 
-        for artifact in self.run.artifacts:
-            pieces = [piece for piece in self.plan.of(artifact.name) if (piece.file, piece.index) not in point.confirmed]
-            if not pieces:
-                # Applied to the end by earlier attempts of a resume.
-                report.restore_file(artifact.name, point.counters[artifact.name])
-                continue
-            resumed = artifact.name in point.counters
-            reading = Reading(point.commands.get(artifact.name, 0), pieces[0].first_line)
-            self._log(f'Aplicando {artifact.name}' + (f', a partir de {pieces[0].label()}' if resumed else ''))
-            report.start_file(artifact.name, point.counters.get(artifact.name))
-            for piece in pieces:
-                before = Reading(reading.command, reading.line), report.file_counters(artifact.name)
-                self._apply_piece(session, policy, report, artifact, piece.start, piece.end, reading, dry_run)
-                policy.flush()
-                if piece.last_in_file:
-                    session.end_artifact()
-                    report.end_file(artifact.name)
-                transactions.after_piece(
-                    piece, lambda piece, last, before=before: self._record(session, report, piece, reading, before, last),
-                )
-            self._log(summarize_file(report.file_counters(artifact.name)))
+    def _apply_group(self, group, session, report: ApplicationReport, attempt: '_Attempt', artifacts: dict,
+                     reading: 'Reading', point: ResumePoint, pool):
+        """Run a group of task pieces in the workers and merge their results in file order."""
+
+        transactions = attempt.transactions
+        last_piece = self.plan.pieces[-1]
+        # The workers start from the settings the main session has now; it waits with no transaction open.
+        state = session.resume_state()
+        session.rollback()
+        done = {
+            index: point.group_done[(piece.file, piece.index)]
+            for index, piece in enumerate(group.pieces)
+            if (piece.file, piece.index) in point.group_done
+        }
+        # The leading pieces of the group in the confirmed prefix were merged by the resume point.
+        merged = 0
+        while merged < len(group.pieces) and _key(group.pieces[merged]) in point.confirmed \
+                and _key(group.pieces[merged]) not in point.group_done:
+            merged += 1
+        fresh = set()
+        tasks = ', '.join(piece.task for piece in group.pieces)
+        self._log(f'  {len(group.pieces)} trechos em até {pool.count} workers: {tasks}')
+
+        def record_for(piece, piece_state, commands, lines, collector):
+            return ProgressRecord(
+                application=report.application,
+                fingerprint=self.fingerprint,
+                file=piece.file,
+                piece=piece.index,
+                task=piece.task,
+                start=piece.start,
+                end=piece.end,
+                last=piece == last_piece,
+                state=piece_state,
+                position={'commands': commands, 'lines': lines, 'errors_offset': None},
+                counters=collector.counters(),
+                errors=collector.errors,
+            )
+
+        def on_done(piece, record):
+            fresh.add((piece.file, piece.index))
+            transactions.committed += 1
+            attempt.progress.confirm(record)
+
+        def on_merge(piece, record):
+            report.merge_piece(piece.file, record.counters, record.errors, reading.command)
+            reading.command += record.position.get('commands', 0)
+            if (piece.file, piece.index) in fresh:
+                report.record_piece(piece)
+            else:
+                report.pieces['last'] = {'file': piece.file, 'piece': piece.index, 'task': piece.task}
+
+        try:
+            run_group(group, pool, artifacts, state, record_for, on_done, on_merge, done, last_piece, self._log, merged)
+        except PieceFailed as exc:
+            report.add_failed_piece(exc.piece.file, exc.piece.label(), exc.counters, exc.errors)
+            raise exc.cause
+        if group.pieces[-1].last_in_file:
+            session.end_artifact()
+            report.end_file(group.file)
+        if last_piece not in group.pieces:
+            session.begin()
 
     def _record(self, session, report: ApplicationReport, piece, reading: 'Reading', before, last: bool) -> ProgressRecord:
         """Progress record of a piece whose commands all ran in the main session, in the transaction of the piece."""
@@ -445,6 +548,23 @@ class Reading:
 
     command: int = 0
     line: int = 1
+
+
+def _key(piece) -> tuple:
+    return piece.file, piece.index
+
+
+def _step_file(step) -> str:
+    return step.file
+
+
+def _first_piece(step):
+    return step.pieces[0] if isinstance(step, Group) else step
+
+
+def _step_confirmed(step, point: ResumePoint) -> bool:
+    pieces = step.pieces if isinstance(step, Group) else (step,)
+    return all((piece.file, piece.index) in point.confirmed for piece in pieces)
 
 
 def piece_counters(after: dict, before: dict) -> dict:
