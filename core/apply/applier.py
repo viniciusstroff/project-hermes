@@ -260,7 +260,8 @@ class ArtifactApplier:
         return report
 
     def _apply_new(self, session, report: ApplicationReport, attempt: '_Attempt') -> str:
-        report.set_pieces(len(self.plan.pieces))
+        if self.by_pieces:
+            report.set_pieces(len(self.plan.pieces))
         # The session may know less than the declaration (a MongoDB server outside a replica set).
         check_capabilities(session.capabilities, self.run.target_adapter, self.mode, self.on_error, self.commit)
         self._note_plan(report)

@@ -290,6 +290,7 @@ class IncompleteApplicationTest(PieceTestCase):
         report, connection = self.apply(commit='single')
 
         self.assertEqual(report.result, COMMITTED)
+        self.assertIsNone(report.pieces)
         self.assertFalse(self.server.schema)
         self.assertFalse(any(sql.startswith('CREATE') for sql in connection.log))
 
